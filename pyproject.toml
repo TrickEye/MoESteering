@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moe-steering"
+version = "0.1.0"
+description = "Router-visible/invisible decomposition and intervention framework for MoE models"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.49",
+    "accelerate",
+    "safetensors",
+    "huggingface_hub",
+    "numpy",
+    "tqdm",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
