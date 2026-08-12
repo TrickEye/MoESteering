@@ -51,14 +51,28 @@ PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python \
   scripts/stage0_verify.py \
   --model models/OLMoE-1B-7B-0924 \
   --device cpu --quantize int8 \
-  --out results/stage0_verify.json
+  --out results/stage0/stage0_verify_int8_cpu.json
 
-# 试图跑 MPS（--device mps；见下方已知问题）
+# CPU + int4 专家量化（nf4 + double quant；路由器保持 bf16）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python \
+  scripts/stage0_verify.py \
+  --model models/OLMoE-1B-7B-0924 \
+  --device cpu --quantize int4 \
+  --out results/stage0/stage0_verify_int4_cpu.json
+
+# MPS + int4（当前可跑通；绕开 int8 在 MPS 的 CB/SCB 报错）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python \
+  scripts/stage0_verify.py \
+  --model models/OLMoE-1B-7B-0924 \
+  --device mps --quantize int4 \
+  --out results/stage0/stage0_verify_int4_mps.json
+
+# MPS + int8 不可用（--device mps；见下方已知问题）
 PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python \
   scripts/stage0_verify.py \
   --model models/OLMoE-1B-7B-0924 \
   --device mps --quantize int8 \
-  --out results/stage0_verify.json
+  --out results/stage0/stage0_verify_int8_mps.json
 ```
 
 注意：加载模型和 MPS 相关命令必须在非沙箱（escalated）环境执行。
@@ -77,6 +91,8 @@ cat models/OLMoE-1B-7B-0924/config.json
 ## 5. 已知问题
 
 - 18GB 统一内存下，bf16 全精度（13.8GB）在 MPS 上加载会 OOM。
-- 方案：bitsandbytes int8 只量化专家（`llm_int8_skip_modules=["gate"]`），路由器保持 bf16，加载后 RSS 约 5.5GB。
-- CPU + int8 已跑通前向；bnb 的 MPS int8 前向仍有状态（CB/SCB）未随模块搬移的报错，待修复。
+- 方案：bitsandbytes 只量化专家（`llm_int8_skip_modules=["gate"]`，int4 分支同样生效），路由器保持 bf16。
+- CPU + int8、CPU + int4、MPS + int4 均已跑通 stage0 验证（正交性断言 + 干预 smoke test）；int4 峰值内存约 7.0GB（`/usr/bin/time -l` peak memory footprint）。
+- bnb 的 MPS int8 前向仍有状态（CB/SCB）未随模块搬移的报错；改用 int4（走 MPS 纯 PyTorch 回退路径）可绕开，MPS + int4 已跑通。
+- MoE block 的 pre-hook 收到的隐藏状态是 3D（batch, seq, D），hooks/decompose 已按 2D 展平处理；早期版本会在 `R @ h.T` 处因 3D 批量 matmul 报错（所有 quantize 模式都会踩到，与量化无关）。
 - transformers 5.x 的 OLMoE 专家为 3D 参数、无法 bnb 量化，故锁定 4.49.0。

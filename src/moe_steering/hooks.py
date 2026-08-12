@@ -51,18 +51,22 @@ def register_capture_hooks(
     def make_hook(layer: int, decomp: Decomposition):
         def hook(module, args):
             h16 = args[0]
-            h = h16.detach().float()
+            # OLMoE passes 3D hidden states (batch, seq, D) into the MoE block;
+            # flatten to (N, D) so projection and the residual check are plain 2D.
+            shape = h16.shape
+            h16f = h16.detach().reshape(-1, shape[-1])
+            h = h16f.float()
             h_vis, h_blind = split(h, decomp)
             residual = router_residual(decomp.R, h, h_vis, h_blind)
 
             # Informational: residual when everything stays in bf16 (routing
             # dtype). Expect ~1e-3..1e-2; quantifies dtype rounding, not the
             # decomposition itself.
-            Vr16 = decomp.Vh.T.to(device=h16.device, dtype=h16.dtype)
-            R16 = decomp.R.to(device=h16.device, dtype=h16.dtype)
-            h_blind16 = h16 - (h16 @ Vr16) @ Vr16.T
+            Vr16 = decomp.Vh.T.to(device=h16f.device, dtype=h16f.dtype)
+            R16 = decomp.R.to(device=h16f.device, dtype=h16f.dtype)
+            h_blind16 = h16f - (h16f @ Vr16) @ Vr16.T
             residual["ratio_bf16"] = float(
-                ((R16 @ h_blind16.T).abs().amax(dim=0) / (R16 @ h16.T).abs().amax(dim=0).clamp_min(1e-12)).max()
+                ((R16 @ h_blind16.T).abs().amax(dim=0) / (R16 @ h16f.T).abs().amax(dim=0).clamp_min(1e-12)).max()
             )
             residual["recon_max_abs"] = float((h - h_vis - h_blind).abs().max())
 
@@ -108,11 +112,20 @@ class Intervention:
             vec = vec(h, h_vis, h_blind)
         if vec is None:
             raise ValueError(f"Intervention on layer {self.layer} has no vector")
-        vec = vec.to(target.dtype)
+        vec = vec.to(device=target.device, dtype=target.dtype)
         if self.op == "add":
             modified = target + self.scale * vec
         elif self.op == "set":
-            modified = vec.reshape(1, -1).expand(target.shape).clone()
+            if vec.ndim == 1:
+                modified = vec.unsqueeze(0).expand(target.shape).clone()
+            else:
+                if vec.shape != target.shape:
+                    raise ValueError(
+                        f"set on layer {self.layer}: vector shape {tuple(vec.shape)} does not match "
+                        f"channel shape {tuple(target.shape)}; pass a single (D,) vector or a "
+                        "per-token (N, D) matrix"
+                    )
+                modified = vec.clone()
         else:
             raise ValueError(f"unknown op: {self.op}")
         if self.channel == "full":
@@ -134,12 +147,13 @@ def register_intervention_hooks(model, interventions: list[Intervention], decomp
     def make_hook(layer: int, ivs: list[Intervention], decomp: Decomposition):
         def hook(module, args):
             h16 = args[0]
-            h = h16.float()
+            shape = h16.shape
+            h = h16.float().reshape(-1, shape[-1])
             h_vis, h_blind = split(h, decomp)
             for iv in ivs:
                 h = iv.apply(h, h_vis, h_blind)
             fired[layer] = True
-            return (h.to(h16.dtype),)
+            return (h.to(h16.dtype).reshape(shape),)
 
         return hook
 

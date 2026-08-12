@@ -71,14 +71,14 @@ def rel_max_change(a: torch.Tensor, b: torch.Tensor) -> float:
 def main():
     parser = argparse.ArgumentParser(description="Stage 0: h_vis/h_blind decomposition verification on OLMoE")
     parser.add_argument("--model", default="allenai/OLMoE-1B-7B-0924")
-    parser.add_argument("--out", default="results/stage0_verify.json")
+    parser.add_argument("--out", default="results/stage0/stage0_verify.json")
     parser.add_argument("--tol", type=float, default=1e-4, help="assertion tolerance for max|R h_blind|/max|R h|")
     parser.add_argument("--device", default=None, help="torch device (default: mps if available else cpu)")
     parser.add_argument(
         "--quantize",
         default="int8",
-        choices=["none", "int8"],
-        help="int8 quantizes experts only (router kept exact); use none for full bf16",
+        choices=["none", "int8", "int4"],
+        help="int8/int4 quantize experts only (router kept exact); use none for full bf16",
     )
     parser.add_argument("--max-length", type=int, default=64)
     parser.add_argument("--prompt-a", default="The capital of France is")
@@ -152,7 +152,13 @@ def main():
         stats_b = run_capture(
             model, tokenizer, args.prompt_b, decompositions, tol=args.tol, max_length=args.max_length
         )
+        h_blind_a = stats_a.per_layer[layer].h_blind
         h_blind_b = stats_b.per_layer[layer].h_blind
+        # Different prompts tokenize to different lengths; replace h_blind only
+        # on the overlapping token prefix and keep the rest of A untouched.
+        n_overlap = min(h_blind_a.shape[0], h_blind_b.shape[0])
+        h_blind_b = h_blind_a.clone()
+        h_blind_b[:n_overlap] = stats_b.per_layer[layer].h_blind[:n_overlap]
 
         torch.manual_seed(0)
         Vr = decompositions[layer].Vh.T
@@ -217,7 +223,7 @@ def main():
     }
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result, indent=2))
+    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\nsaved results -> {out_path}")
 
 

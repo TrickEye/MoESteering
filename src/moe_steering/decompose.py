@@ -78,6 +78,10 @@ def router_residual(
     ~1e-6 (machine precision of the SVD-based projector).
     """
     R = R.to(h.device)
+    # Hidden states can arrive as (N, D) or (batch, seq, D); flatten so the
+    # matmul below is always plain 2D @ 2D.
+    h = h.reshape(-1, h.shape[-1])
+    h_blind = h_blind.reshape(-1, h_blind.shape[-1])
     rh = R @ h.T
     rblind = R @ h_blind.T
     scale = rh.abs().amax(dim=0)
