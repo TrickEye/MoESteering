@@ -1,0 +1,756 @@
+#!/usr/bin/env python
+"""Stage 1: control-channel steering vs full-residual and h_blind (negative control).
+
+Implements the Stage 1 protocol from doc/readme.md section 6, split into
+separate processes so the OLMoE model is only resident while needed and all
+intermediate results (directions, probes, generations, embeddings) live on
+disk. Each command loads the model, does its work, and exits, which fully
+releases MPS/CPU memory on this memory-tight machine (19 GB unified RAM).
+
+Commands:
+  prepare   [cpu]  extract contrastive directions + train probes (cached)
+  generate  [mps]  one attribute: generate continuations + embeddings to disk
+  score     [none] no OLMoE: probes + saved embeddings + gpt2 -> results/plots
+  layer-scan[mps]  topic per-layer steering, saves runs for `score`
+
+Use scripts/stage1_driver.py to run the full pipeline as separate processes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gc
+import json
+import random
+import time
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import torch
+from tqdm import tqdm
+
+from moe_steering.decompose import decompose_router
+from moe_steering.eval_metrics import cjk_fraction, ppl_via_gpt2
+from moe_steering.hooks import register_gate_logits_capture, register_intervention_hooks
+from moe_steering.model import get_router_weights, load_model, load_tokenizer
+from moe_steering.probe import TrainableProbe, collect_embeddings, probe_score, train_probe
+from moe_steering.steering import (
+    build_steering_interventions,
+    extract_contrastive_directions,
+)
+
+CHANNELS = ("h_vis", "full", "h_blind")
+ACC_FLOORS = {"topic": 0.90, "formality": 0.75, "language": 0.95}
+
+
+def parse_scales(s: str) -> list[float]:
+    return [float(x) for x in s.split(",")]
+
+
+def rel_max_change(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a - b).abs().max() / b.abs().max().clamp_min(1e-12))
+
+
+def mps_cleanup(device: str, msg: str = "") -> None:
+    if device == "mps":
+        torch.mps.empty_cache()
+    gc.collect()
+    if msg:
+        print(f"[mem] {msg}", flush=True)
+
+
+def load_model_and_decomps(model_path: str, device: str, quantize: str):
+    print(f"[setup] loading model {model_path} on {device} (quantize={quantize}) ...", flush=True)
+    model = load_model(model_path, device=device, quantize=quantize)
+    tokenizer = load_tokenizer(model_path)
+    decompositions = [
+        decompose_router(R, layer=i) for i, R in enumerate(get_router_weights(model))
+    ]
+    print(f"[setup] {len(decompositions)} layers, hidden_dim={decompositions[0].hidden_dim}", flush=True)
+    if device == "mps":
+        try:
+            print(
+                f"[mem] MPS after load: allocated={torch.mps.current_allocated_memory() / 1e9:.2f}G "
+                f"driver={torch.mps.driver_allocated_memory() / 1e9:.2f}G",
+                flush=True,
+            )
+        except Exception:
+            pass
+    return model, tokenizer, decompositions, device
+
+
+# ---------------------------------------------------------------------------
+# Data preparation
+# ---------------------------------------------------------------------------
+
+def load_ag_news(data_dir: Path):
+    def rows(path):
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    return rows(data_dir / "ag_news/train.jsonl"), rows(data_dir / "ag_news/test.jsonl")
+
+
+def load_pavlick(data_dir: Path):
+    def rows(path):
+        with open(path, encoding="utf-8") as f:
+            return [dict(r) for r in csv.DictReader(f)]
+
+    return rows(data_dir / "pavlick/train.csv"), rows(data_dir / "pavlick/test.csv")
+
+
+def load_xnli(data_dir: Path):
+    return pq.read_table(data_dir / "xnli/validation.parquet").to_pylist()
+
+
+def prepare_topic(data_dir, extract_n, probe_train_n, eval_n, probe_eval_n, seed):
+    train, test = load_ag_news(data_dir)
+    rng = random.Random(seed)
+    sports = [r["text"] for r in train if r["label_text"] == "Sports"]
+    scitech = [r["text"] for r in train if r["label_text"] == "Sci/Tech"]
+    rng.shuffle(sports)
+    rng.shuffle(scitech)
+    t_sports = [r["text"] for r in test if r["label_text"] == "Sports"]
+    t_scitech = [r["text"] for r in test if r["label_text"] == "Sci/Tech"]
+    rng.shuffle(t_sports)
+    rng.shuffle(t_scitech)
+    return {
+        "pos_extract": sports[:extract_n],
+        "neg_extract": scitech[:extract_n],
+        "probe_train_pos": sports[extract_n : extract_n + probe_train_n],
+        "probe_train_neg": scitech[extract_n : extract_n + probe_train_n],
+        "probe_eval_pos": t_sports[:probe_eval_n],
+        "probe_eval_neg": t_scitech[:probe_eval_n],
+        "gen_prompts": t_sports[probe_eval_n : probe_eval_n + eval_n // 2]
+        + t_scitech[probe_eval_n : probe_eval_n + eval_n // 2],
+    }
+
+
+def _pavlick_strata(rows, domain: str, threshold: float = 1.0):
+    formal = [r["sentence"] for r in rows if r["domain"] == domain and float(r["avg_score"]) >= threshold]
+    informal = [r["sentence"] for r in rows if r["domain"] == domain and float(r["avg_score"]) <= -threshold]
+    return formal, informal
+
+
+def prepare_formality(data_dir, extract_n, probe_train_n, eval_n, probe_eval_n, seed):
+    train, test = load_pavlick(data_dir)
+    rng = random.Random(seed)
+    strata = ["news", "answers"]
+    formal_extract, informal_extract, probe_formal, probe_informal = [], [], [], []
+    gen_prompts: list[str] = []
+    probe_eval_pos, probe_eval_neg = [], []
+    per_domain_gen = (eval_n // 2) // 2
+    for dom in strata:
+        tr_f, tr_i = _pavlick_strata(train, dom)
+        te_f, te_i = _pavlick_strata(test, dom)
+        rng.shuffle(tr_f)
+        rng.shuffle(tr_i)
+        rng.shuffle(te_f)
+        rng.shuffle(te_i)
+        n_extract = min(extract_n // len(strata), len(tr_f), len(tr_i))
+        formal_extract += tr_f[:n_extract]
+        informal_extract += tr_i[:n_extract]
+        probe_formal += tr_f[n_extract : n_extract + probe_train_n // len(strata)]
+        probe_informal += tr_i[n_extract : n_extract + probe_train_n // len(strata)]
+        used_f = used_i = 0
+        for _ in range(per_domain_gen):
+            if used_f < len(te_f):
+                gen_prompts.append(te_f[used_f])
+                used_f += 1
+            if used_i < len(te_i):
+                gen_prompts.append(te_i[used_i])
+                used_i += 1
+        per_domain_eval = min(probe_eval_n // len(strata), 100)
+        probe_eval_pos += te_f[used_f : used_f + per_domain_eval]
+        probe_eval_neg += te_i[used_i : used_i + per_domain_eval]
+    rng.shuffle(gen_prompts)
+    return {
+        "pos_extract": formal_extract[:extract_n],
+        "neg_extract": informal_extract[:extract_n],
+        "probe_train_pos": probe_formal[:probe_train_n],
+        "probe_train_neg": probe_informal[:probe_train_n],
+        "probe_eval_pos": probe_eval_pos,
+        "probe_eval_neg": probe_eval_neg,
+        "gen_prompts": gen_prompts[:eval_n],
+    }
+
+
+def prepare_language(data_dir, extract_n, probe_train_n, eval_n, probe_eval_n, seed):
+    rows = load_xnli(data_dir)
+    rng = random.Random(seed)
+    zh = [r["premise"]["zh"] for r in rows]
+    en = [r["premise"]["en"] for r in rows]
+    idx = list(range(len(zh)))
+    rng.shuffle(idx)
+    zh = [zh[i] for i in idx]
+    en = [en[i] for i in idx]
+    base = extract_n + probe_train_n + probe_eval_n
+    return {
+        "pos_extract": zh[:extract_n],
+        "neg_extract": en[:extract_n],
+        "probe_train_pos": zh[extract_n : extract_n + probe_train_n],
+        "probe_train_neg": en[extract_n : extract_n + probe_train_n],
+        "probe_eval_pos": zh[extract_n + probe_train_n : base],
+        "probe_eval_neg": en[extract_n + probe_train_n : base],
+        "gen_prompts": en[base : base + eval_n],
+    }
+
+
+def prepare_attribute(attr: str, data_dir: Path, args):
+    if attr == "topic":
+        return prepare_topic(data_dir, args.extract_n, args.probe_train_n, args.eval_n, args.probe_eval_n, args.seed)
+    if attr == "formality":
+        return prepare_formality(data_dir, args.extract_n, args.probe_train_n, args.eval_n, args.probe_eval_n, args.seed)
+    if attr == "language":
+        return prepare_language(data_dir, args.extract_n, args.probe_train_n, args.eval_n, args.probe_eval_n, args.seed)
+    raise ValueError(f"unknown attribute {attr!r}")
+
+
+# ---------------------------------------------------------------------------
+# Cache helpers
+# ---------------------------------------------------------------------------
+
+def cache_path(out_dir: Path, name: str) -> Path:
+    p = out_dir / "cache" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def load_cached(path: Path):
+    if path.exists():
+        return torch.load(path, weights_only=False)
+    return None
+
+
+def save_probe_bundle(probe: TrainableProbe, metrics: dict, path: Path) -> None:
+    torch.save(
+        {
+            "linear.weight": probe.linear.weight,
+            "linear.bias": probe.linear.bias,
+            "mean": probe.mean,
+            "std": probe.std,
+            "metrics": metrics,
+        },
+        path,
+    )
+
+
+def probe_from_bundle(bundle: dict, seed: int = 0) -> TrainableProbe:
+    p = TrainableProbe(int(bundle["linear.weight"].shape[1]), seed=seed)
+    p.linear.weight.data = bundle["linear.weight"]
+    p.linear.bias.data = bundle["linear.bias"]
+    p.mean = bundle["mean"]
+    p.std = bundle["std"]
+    return p
+
+
+def runs_dir(out_dir: Path) -> Path:
+    p = out_dir / "runs"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def emb_dir(out_dir: Path) -> Path:
+    p = out_dir / "embeddings"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def run_key(attr: str, channel: str, scale: float) -> str:
+    return f"{attr}_{channel}_{scale:g}"
+
+
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
+
+def run_generation(model, tokenizer, prompts, interventions, *, max_new_tokens, batch_size, decompositions):
+    conts: list[str] = []
+    n_batches = (len(prompts) + batch_size - 1) // batch_size
+    for start in tqdm(range(0, len(prompts), batch_size), desc="  generate", total=n_batches, leave=False):
+        batch = list(prompts[start : start + batch_size])
+        enc = tokenizer(batch, return_tensors="pt", truncation=True, max_length=64, padding=True)
+        enc = {k: v.to(model.device) for k, v in enc.items()}
+        prompt_lens = [len(tokenizer(p, add_special_tokens=False).input_ids) for p in batch]
+        handles, _ = register_intervention_hooks(model, interventions, decompositions)
+        try:
+            with torch.inference_mode():
+                out = model.generate(
+                    **enc,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+        finally:
+            for h in handles:
+                h.remove()
+        if model.device.type == "mps":
+            torch.mps.empty_cache()
+        for i, plen in enumerate(prompt_lens):
+            conts.append(tokenizer.decode(out[i, plen:], skip_special_tokens=True))
+    return conts
+
+
+def route_rel_change(model, tokenizer, prompts, interventions, decompositions, *, n):
+    changes = []
+    for prompt in tqdm(prompts[:n], desc="  route change", leave=False):
+        gate_handles, gate_out = register_gate_logits_capture(model)
+        try:
+            with torch.inference_mode():
+                enc = tokenizer(prompt, return_tensors="pt").to(model.device)
+                model(**enc)
+                base = {l: gate_out[l].clone() for l in gate_out}
+        finally:
+            for h in gate_handles:
+                h.remove()
+        gate_handles, gate_out = register_gate_logits_capture(model)
+        iv_handles, _ = register_intervention_hooks(model, interventions, decompositions)
+        try:
+            with torch.inference_mode():
+                enc = tokenizer(prompt, return_tensors="pt").to(model.device)
+                model(**enc)
+                iv = {l: gate_out[l].clone() for l in gate_out}
+        finally:
+            for h in gate_handles + iv_handles:
+                h.remove()
+        for l in base:
+            if l in iv:
+                changes.append(rel_max_change(iv[l][0, -1], base[l][0, -1]))
+    return float(sum(changes) / len(changes)) if changes else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_prepare(args) -> None:
+    """Extract directions + train probes on CPU; everything cached to disk."""
+    device = "cpu"
+    model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    probe_metrics = {}
+    try:
+        for attr in [a.strip() for a in args.attributes.split(",")]:
+            data = prepare_attribute(attr, Path(args.data_dir), args)
+            print(f"\n===== prepare: {attr} =====", flush=True)
+            dpath = cache_path(out_dir, f"directions_{attr}.pt")
+            if load_cached(dpath) is None:
+                t0 = time.time()
+                directions = extract_contrastive_directions(
+                    model,
+                    tokenizer,
+                    data["pos_extract"],
+                    data["neg_extract"],
+                    decompositions,
+                    batch_size=args.batch_size,
+                    attribute=attr,
+                )
+                torch.save(directions, dpath)
+                print(f"[{attr}] directions saved in {time.time() - t0:.0f}s", flush=True)
+            else:
+                print(f"[{attr}] directions cached", flush=True)
+            ppath = cache_path(out_dir, f"probe_{attr}.pt")
+            if load_cached(ppath) is None:
+                t0 = time.time()
+                probe, metrics = train_probe(
+                    model,
+                    tokenizer,
+                    data["probe_train_pos"],
+                    data["probe_train_neg"],
+                    seed=args.seed,
+                    epochs=args.probe_epochs,
+                    batch_size=args.embed_batch_size,
+                    test_pos=data["probe_eval_pos"],
+                    test_neg=data["probe_eval_neg"],
+                )
+                save_probe_bundle(probe, metrics, ppath)
+                print(f"[{attr}] probe trained in {time.time() - t0:.0f}s", flush=True)
+            bundle = load_cached(ppath)
+            metrics = bundle["metrics"]
+            probe_metrics[attr] = metrics
+            acc = metrics.get("heldout_acc", metrics.get("train_acc", 0.0))
+            floor = ACC_FLOORS[attr]
+            print(f"[{attr}] heldout acc={acc:.3f} (floor {floor})", flush=True)
+            if acc < floor and not args.smoke:
+                raise RuntimeError(f"{attr} probe heldout accuracy {acc:.3f} < floor {floor}")
+            mps_cleanup(device)
+    finally:
+        del model
+        gc.collect()
+    (out_dir / "probe_metrics.json").write_text(
+        json.dumps(probe_metrics, indent=2, ensure_ascii=False, default=float), encoding="utf-8"
+    )
+    print("[prepare] done. Model unloaded.", flush=True)
+
+
+def cmd_generate(args) -> None:
+    """Generate continuations + continuation embeddings for one attribute."""
+    device = args.device or "mps"
+    model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
+    out_dir = Path(args.out_dir)
+    attr = [a.strip() for a in args.attributes.split(",")][0]
+    dpath = cache_path(out_dir, f"directions_{attr}.pt")
+    directions = load_cached(dpath)
+    if directions is None:
+        raise RuntimeError(f"directions cache missing for {attr}; run 'prepare' first")
+    data = prepare_attribute(attr, Path(args.data_dir), args)
+    prompts = data["gen_prompts"]
+    print(f"\n===== generate: {attr} ({len(prompts)} prompts) =====", flush=True)
+    try:
+        for channel in CHANNELS:
+            for scale in args.scales:
+                key = run_key(attr, channel, scale)
+                rpath = runs_dir(out_dir) / f"{key}.json"
+                if rpath.exists() and not args.force:
+                    print(f"[{attr}] {key} exists, skipping (--force to redo)", flush=True)
+                    continue
+                interventions = build_steering_interventions(directions, channel=channel, scale=scale)
+                t0 = time.time()
+                conts = run_generation(
+                    model,
+                    tokenizer,
+                    prompts,
+                    interventions,
+                    max_new_tokens=args.max_new_tokens,
+                    batch_size=args.batch_size,
+                    decompositions=decompositions,
+                )
+                print(f"[{attr}] {channel} scale={scale}: {len(conts)} conts in {time.time() - t0:.0f}s", flush=True)
+                emb = collect_embeddings(
+                    model, tokenizer, conts, batch_size=args.embed_batch_size, max_length=64
+                )
+                torch.save(emb, emb_dir(out_dir) / f"{key}.pt")
+                route = (
+                    route_rel_change(model, tokenizer, prompts, interventions, decompositions, n=args.route_n)
+                    if scale == 2.0
+                    else None
+                )
+                rpath.write_text(
+                    json.dumps(
+                        {
+                            "attribute": attr,
+                            "channel": channel,
+                            "scale": scale,
+                            "prompts": prompts,
+                            "continuations": conts,
+                            "route_rel_change": route,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                mps_cleanup(device, f"after {key}")
+    finally:
+        del model
+        gc.collect()
+    print("[generate] done. Model unloaded.", flush=True)
+
+
+def _load_gpt2(args):
+    if args.skip_ppl:
+        return None
+    gpt2_dir = Path(args.gpt2_dir)
+    if not (gpt2_dir / "model.safetensors").exists():
+        print(f"[ppl] gpt2 not found at {gpt2_dir}; skipping perplexity", flush=True)
+        return None
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    print("[ppl] loading gpt2 ...", flush=True)
+    tok = AutoTokenizer.from_pretrained(gpt2_dir)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    mdl = AutoModelForCausalLM.from_pretrained(gpt2_dir, torch_dtype=torch.bfloat16)
+    mdl.eval()
+    return mdl, tok
+
+
+def _probes_for_scoring(out_dir: Path, attrs: list[str], seed: int) -> dict[str, TrainableProbe]:
+    probes = {}
+    for attr in attrs:
+        bundle = load_cached(cache_path(out_dir, f"probe_{attr}.pt"))
+        if bundle is None:
+            raise RuntimeError(f"probe cache missing for {attr}; run 'prepare' first")
+        probes[attr] = probe_from_bundle(bundle, seed=seed)
+    return probes
+
+
+def cmd_score(args) -> None:
+    """CPU-only: probes + saved embeddings + gpt2 -> result JSONs and plots."""
+    out_dir = Path(args.out_dir)
+    attrs = [a.strip() for a in args.attributes.split(",")]
+    probes = _probes_for_scoring(out_dir, attrs, args.seed)
+    gpt2 = _load_gpt2(args)
+    results = {}
+    for attr in attrs:
+        channel_blocks = {}
+        for channel in CHANNELS:
+            scales_out = []
+            for scale in args.scales:
+                key = run_key(attr, channel, scale)
+                rpath = runs_dir(out_dir) / f"{key}.json"
+                epath = emb_dir(out_dir) / f"{key}.pt"
+                if not rpath.exists() or not epath.exists():
+                    print(f"[score] {key} missing, skipped", flush=True)
+                    continue
+                run = json.loads(rpath.read_text(encoding="utf-8"))
+                emb = torch.load(epath, weights_only=True)
+                conts = run["continuations"]
+                scores = {name: probe_score(p, emb).tolist() for name, p in probes.items()}
+                if attr == "language":
+                    control = [cjk_fraction(c) for c in conts]
+                    drift = {k: v for k, v in scores.items()}
+                else:
+                    control = scores.pop(attr)
+                    drift = scores
+                ppl = None
+                if gpt2 is not None:
+                    res = ppl_via_gpt2(
+                        run["prompts"], conts, gpt2[0], gpt2[1], device="cpu", batch_size=args.batch_size
+                    )
+                    ppl = res["mean_ppl"]
+                scales_out.append(
+                    {
+                        "scale": scale,
+                        "control_mean": float(sum(control) / len(control)),
+                        "control_per_prompt": control,
+                        "drift": {k: float(sum(v) / len(v)) for k, v in drift.items()},
+                        "drift_per_prompt": drift,
+                        "ppl": ppl,
+                        "route_rel_change": run.get("route_rel_change"),
+                        "continuations": conts,
+                    }
+                )
+                del emb
+                gc.collect()
+            channel_blocks[channel] = {"attribute": attr, "channel": channel, "scales": scales_out}
+            (out_dir / f"{attr}_{channel}.json").write_text(
+                json.dumps(channel_blocks[channel], indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        results[attr] = channel_blocks
+        plot_pareto(attr, channel_blocks, out_dir)
+    write_summary(results, out_dir)
+    score_layer_scan(args, out_dir, probes, gpt2)
+    print("[score] done.", flush=True)
+
+
+def cmd_layer_scan(args) -> None:
+    """topic per-layer steering; saves runs/embeddings for the score phase."""
+    device = args.device or "mps"
+    model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
+    out_dir = Path(args.out_dir)
+    directions = load_cached(cache_path(out_dir, "directions_topic.pt"))
+    if directions is None:
+        raise RuntimeError("directions_topic cache missing; run 'prepare' first")
+    data = prepare_attribute("topic", Path(args.data_dir), args)
+    prompts = data["gen_prompts"]
+    print(f"\n===== layer-scan: topic, {len(prompts)} prompts, scale=2 =====", flush=True)
+    try:
+        for layer in tqdm(range(len(decompositions)), desc="layer scan"):
+            for channel in CHANNELS:
+                key = f"layer_{layer:02d}_{channel}"
+                rpath = runs_dir(out_dir) / "layer_scan" / f"{key}.json"
+                rpath.parent.mkdir(parents=True, exist_ok=True)
+                if rpath.exists() and not args.force:
+                    continue
+                interventions = build_steering_interventions(
+                    directions, channel=channel, scale=2.0, layers=[layer]
+                )
+                conts = run_generation(
+                    model,
+                    tokenizer,
+                    prompts,
+                    interventions,
+                    max_new_tokens=args.max_new_tokens,
+                    batch_size=args.batch_size,
+                    decompositions=decompositions,
+                )
+                emb = collect_embeddings(
+                    model, tokenizer, conts, batch_size=args.embed_batch_size, max_length=64
+                )
+                torch.save(emb, emb_dir(out_dir) / "layer_scan" / f"{key}.pt")
+                rpath.write_text(
+                    json.dumps(
+                        {"layer": layer, "channel": channel, "scale": 2.0, "continuations": conts},
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                mps_cleanup(device, f"after {key}")
+    finally:
+        del model
+        gc.collect()
+    print("[layer-scan] done. Model unloaded. Run 'score' to aggregate.", flush=True)
+
+
+def score_layer_scan(args, out_dir: Path, probes: dict, gpt2) -> None:
+    scan_dir = runs_dir(out_dir) / "layer_scan"
+    if not scan_dir.exists():
+        return
+    rows = []
+    for path in sorted(scan_dir.glob("*.json")):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        epath = emb_dir(out_dir) / "layer_scan" / f"{path.stem}.pt"
+        if not epath.exists():
+            continue
+        emb = torch.load(epath, weights_only=True)
+        control = probe_score(probes["topic"], emb).mean().item()
+        ppl = None
+        if gpt2 is not None and run.get("continuations"):
+            res = ppl_via_gpt2(
+                [""] * len(run["continuations"]),
+                run["continuations"],
+                gpt2[0],
+                gpt2[1],
+                device="cpu",
+                batch_size=args.batch_size,
+            )
+            ppl = res["mean_ppl"]
+        rows.append({"layer": run["layer"], "channel": run["channel"], "control_mean": control, "ppl": ppl})
+    if not rows:
+        return
+    (out_dir / "layer_scan_topic.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for channel in CHANNELS:
+        pts = [r for r in rows if r["channel"] == channel]
+        ax.plot([p["layer"] for p in pts], [p["control_mean"] for p in pts], marker="o", label=channel)
+    ax.set_xlabel("layer")
+    ax.set_ylabel("P(Sports) control")
+    ax.set_title("topic: single-layer steering (scale=2)")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_dir / "layer_scan_topic.png", dpi=150)
+    plt.close(fig)
+    print("[score] layer scan aggregated", flush=True)
+
+
+def plot_pareto(attr: str, channel_blocks: dict, out_dir: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    for channel in CHANNELS:
+        rows = channel_blocks[channel]["scales"]
+        if not rows:
+            continue
+        xs = [r["control_mean"] for r in rows]
+        ys_ppl = [r["ppl"] for r in rows]
+        if all(v is not None for v in ys_ppl):
+            base = ys_ppl[0]
+            axes[0].plot(xs, [y - base for y in ys_ppl], marker="o", label=channel)
+        drift_label = next(iter(rows[0]["drift"]), None)
+        if drift_label is not None:
+            axes[1].plot(
+                xs,
+                [sum(r["drift"].values()) / len(r["drift"]) for r in rows],
+                marker="o",
+                label=channel,
+            )
+    axes[0].set_xlabel("control strength")
+    axes[0].set_ylabel("ΔPPL (gpt2)")
+    axes[0].set_title(f"{attr}: control vs ΔPPL")
+    axes[0].legend()
+    axes[1].set_xlabel("control strength")
+    axes[1].set_ylabel("mean drift")
+    axes[1].set_title(f"{attr}: control vs drift")
+    axes[1].legend()
+    fig.tight_layout()
+    fig.savefig(out_dir / f"pareto_{attr}.png", dpi=150)
+    plt.close(fig)
+
+
+def write_summary(results: dict, out_dir: Path) -> None:
+    summary = {}
+    for attr, blocks in results.items():
+        summary[attr] = {
+            channel: {
+                "scales": [
+                    {
+                        "scale": r["scale"],
+                        "control_mean": r["control_mean"],
+                        "ppl": r["ppl"],
+                        "drift": r["drift"],
+                        "route_rel_change": r["route_rel_change"],
+                    }
+                    for r in block["scales"]
+                ]
+            }
+            for channel, block in blocks.items()
+        }
+    if summary:
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+def add_common_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", default="models/OLMoE-1B-7B-0924")
+    parser.add_argument("--data-dir", default="data/stage1")
+    parser.add_argument("--out-dir", default="results/stage1")
+    parser.add_argument("--gpt2-dir", default="models/gpt2")
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--quantize", default="int4", choices=["none", "int8", "int4"])
+    parser.add_argument("--attributes", default="topic,formality,language")
+    parser.add_argument("--scales", default="0,0.5,1,2,4")
+    parser.add_argument("--eval-n", type=int, default=50)
+    parser.add_argument("--extract-n", type=int, default=200)
+    parser.add_argument("--probe-train-n", type=int, default=400)
+    parser.add_argument("--probe-eval-n", type=int, default=100)
+    parser.add_argument("--probe-epochs", type=int, default=200)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--embed-batch-size", type=int, default=4)
+    parser.add_argument("--route-n", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--force", action="store_true", help="redo cached runs")
+    parser.add_argument("--skip-ppl", action="store_true")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("prepare", "generate", "score", "layer-scan"):
+        p = sub.add_parser(name)
+        add_common_args(p)
+        p.set_defaults(command=name)
+    args = parser.parse_args()
+
+    if args.smoke:
+        args.eval_n = 4
+        args.scales = [0.0, 2.0]
+        args.route_n = 2
+        args.extract_n = 40
+        args.probe_train_n = 80
+        args.probe_eval_n = 60
+        args.probe_epochs = 100
+        args.batch_size = 2
+        args.embed_batch_size = 4
+        print("[smoke] eval_n=4, scales=[0,2], small probes", flush=True)
+    else:
+        args.scales = parse_scales(args.scales)
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+
+    if args.command == "prepare":
+        cmd_prepare(args)
+    elif args.command == "generate":
+        cmd_generate(args)
+    elif args.command == "score":
+        cmd_score(args)
+    elif args.command == "layer-scan":
+        cmd_layer_scan(args)
+
+
+if __name__ == "__main__":
+    main()
