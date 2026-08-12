@@ -96,3 +96,30 @@ cat models/OLMoE-1B-7B-0924/config.json
 - bnb 的 MPS int8 前向仍有状态（CB/SCB）未随模块搬移的报错；改用 int4（走 MPS 纯 PyTorch 回退路径）可绕开，MPS + int4 已跑通。
 - MoE block 的 pre-hook 收到的隐藏状态是 3D（batch, seq, D），hooks/decompose 已按 2D 展平处理；早期版本会在 `R @ h.T` 处因 3D 批量 matmul 报错（所有 quantize 模式都会踩到，与量化无关）。
 - transformers 5.x 的 OLMoE 专家为 3D 参数、无法 bnb 量化，故锁定 4.49.0。
+
+## 6. 阶段 1（控制通道 steering）
+
+阶段 1 用分进程流水线（19.3 GB 统一内存下模型按阶段装载/卸载，中间结果落盘），
+详见 `doc/stage1.md`。数据下载命令用 `--run` 打印并执行；模型/MPS 命令需非沙箱运行：
+
+```bash
+# 数据 + gpt2 下载（打印命令；gpt2 需自行 curl，见脚本输出）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python scripts/fetch_stage1_data.py --run
+
+# 冒烟（独立 out-dir）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_driver.py --smoke --out-dir results/stage1_smoke
+
+# 正式（prepare CPU → generate MPS×3 → score CPU）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_driver.py --out-dir results/stage1
+
+# 话题逐层扫描（可选，需先跑正式）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_driver.py --layer-scan --out-dir results/stage1
+```
+
+阶段要点：
+- 冒烟与正式必须用不同 `--out-dir`，否则正式会复用冒烟的小探针缓存。
+- `score` 阶段不加载 OLMoE，只读落盘的 embedding + 探针 + gpt2，出指标与图。
+- 单阶段可断点续跑（已存在的 run 自动跳过，`--force` 重做）。
