@@ -78,7 +78,8 @@ hidden state 的 token 均值，正负集均值差即该层方向；h_vis / full
 
 ### 5.2 generate（MPS，每属性一个进程）
 对每个属性：三条件（h_vis / full / h_blind）× 五档 α，全部 16 层同时施加各自方向；
-greedy 解码、seed=0、max_new_tokens=32。每个 run 保存：prompt、续写文本、续写 embedding（供 score 阶段离线打分）、
+greedy 解码、seed=0、max_new_tokens=32、tokenizer 左填充（decoder-only 批量生成要求，续写按批内统一
+prompt 宽度切片）。每个 run 保存：prompt、续写文本、续写 embedding（供 score 阶段离线打分）、
 以及 α=2 时前 10 条 prompt 的逐层 router logits 相对变化均值。
 
 ### 5.3 score（纯 CPU，无大模型）

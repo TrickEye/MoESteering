@@ -64,6 +64,9 @@ def load_model_and_decomps(model_path: str, device: str, quantize: str):
     print(f"[setup] loading model {model_path} on {device} (quantize={quantize}) ...", flush=True)
     model = load_model(model_path, device=device, quantize=quantize)
     tokenizer = load_tokenizer(model_path)
+    # decoder-only generation requires left padding for batched prompts;
+    # forward-only callers (probes, extraction) still use attention masks.
+    tokenizer.padding_side = "left"
     decompositions = [
         decompose_router(R, layer=i) for i, R in enumerate(get_router_weights(model))
     ]
@@ -272,7 +275,7 @@ def run_generation(model, tokenizer, prompts, interventions, *, max_new_tokens, 
         batch = list(prompts[start : start + batch_size])
         enc = tokenizer(batch, return_tensors="pt", truncation=True, max_length=64, padding=True)
         enc = {k: v.to(model.device) for k, v in enc.items()}
-        prompt_lens = [len(tokenizer(p, add_special_tokens=False).input_ids) for p in batch]
+        width = int(enc["input_ids"].shape[1])  # uniform prompt width after left padding
         handles, _ = register_intervention_hooks(model, interventions, decompositions)
         try:
             with torch.inference_mode():
@@ -287,8 +290,8 @@ def run_generation(model, tokenizer, prompts, interventions, *, max_new_tokens, 
                 h.remove()
         if model.device.type == "mps":
             torch.mps.empty_cache()
-        for i, plen in enumerate(prompt_lens):
-            conts.append(tokenizer.decode(out[i, plen:], skip_special_tokens=True))
+        for i in range(len(batch)):
+            conts.append(tokenizer.decode(out[i, width:], skip_special_tokens=True))
     return conts
 
 
