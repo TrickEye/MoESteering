@@ -153,3 +153,159 @@ greedy 解码、seed=0、max_new_tokens=32。每个 run 保存：prompt、续写
 - 冒烟：`../results/stage1_smoke/`（summary.json、probe_metrics.json、<attr>_<channel>.json、pareto_*.png）
 - 正式（待跑）：`../results/stage1/`
 - 原始 JSON/图已被 `.gitignore` 忽略，不入库；本文档为可追溯摘要。
+
+---
+
+## 9. Methods（学术论文式 · 中英双语 / Paper-style methods, bilingual）
+
+> 本节面向"在同一大领域（机器学习/NLP）工作、但对 MoE 可解释性与激活干预不专精"的同行，
+> 以论文 Methods 的写法介绍：研究问题、方法设计、设计考虑与数据分析。中文为主，英文对照。
+
+### 9.1 问题与目标 · Problem and Objective
+
+**中文**：混合专家（Mixture-of-Experts, MoE）模型的路由器是一个线性层，它只能"看见"隐藏状态落在其
+行空间内的成分（记作 `h_vis`），而看不到与其正交的内容成分（`h_blind`）。本阶段回答一个可检验的问题：
+我们能否**只**在这个低维控制子空间里加一个方向向量（steering），达到与在完整残差流上 steering
+相当的目标控制强度，同时副作用（困惑度上升、非目标属性漂移）更小？若成立，则支持核心假设 H1
+（控制正交性假设），并为后续的内容通道编辑（Stage 2）与跨语言迁移（Stage 3）提供同一套几何坐标。
+
+**English**: In mixture-of-experts (MoE) models, the router is a linear layer that can only
+"see" the component of a hidden state that lies in its row space (denoted `h_vis`); the
+orthogonal content component (`h_blind`) is invisible to it. This stage answers one falsifiable
+question: can we add a direction vector (steering) *only* in this low-dimensional control
+subspace, achieve comparable target control to steering on the full residual stream, and
+incur smaller side effects (perplexity increase, off-target attribute drift)? If yes, this
+supports hypothesis H1 (control-orthogonality) and provides a shared geometric coordinate
+system for the content-editing (Stage 2) and cross-lingual transfer (Stage 3) tasks.
+
+### 9.2 预备：路由可见/不可见分解 · Preliminaries: the router-visible decomposition
+
+**中文**：对每一层路由器权重 `R_l`（E×D）做 SVD，保留非零奇异值对应的右奇异向量 `V_r`，
+投影算子 `P_l = V_r V_rᵀ`；任意隐藏状态被精确拆成 `h_vis = P_l h` 与 `h_blind = h − h_vis`。
+数学保证是 `R_l h_blind ≈ 0`（实测 fp32 残差约 1e-6，机器精度级）。本模型 16 层、hidden_dim 2048、
+每层路由器秩 64，即控制子空间仅占隐藏状态的 3.125%。实现上专家权重用 int4 量化以适配 19.3 GB
+统一内存，路由器保持 bf16，量化不改变分解（stage0 已验证）。
+
+**English**: For each layer's router weight `R_l` (E×D), we take its SVD and keep the right
+singular vectors `V_r` of the nonzero singular values. The projector `P_l = V_r V_rᵀ` splits
+any hidden state exactly into `h_vis = P_l h` and `h_blind = h − h_vis`. The mathematical
+guarantee is `R_l h_blind ≈ 0` (measured fp32 residual ≈1e-6, machine precision). The model
+has 16 layers, hidden_dim 2048, and router rank 64 per layer, so the control subspace is only
+3.125% of the hidden state. Expert weights are int4-quantized to fit 19.3 GB unified memory;
+the router stays bf16, and quantization does not change the decomposition (verified in stage0).
+
+### 9.3 控制方向提取 · Extracting control directions
+
+**中文**：对每个属性准备"目标/非目标"两组文本（话题：Sports vs Sci/Tech；正式度：formal vs
+informal；语言：中文 vs 英文句子）。对每组文本做无干预前向，取每层 MoE 块输入在 token 上的均值，
+正负组均值差即该层的对比方向；对 h_vis、全残差流、h_blind 三个通道各存一份，并逐层做 L2 单位化。
+方向逐层归一化有两个考虑：(1) 论文发现控制子空间逐层旋转，跨层共用同一向量无效，因此每层用
+自己的方向；(2) 单位化让 α 的物理含义在层间可比。设计上刻意排除混淆：正式度在 news/answers
+两个体裁内部分层取高/低分组，避免"正式度 vs 体裁"混杂；语言属性用 XNLI 的平行翻译句，保证
+中英句子内容对齐、不引入话题差异。提取后校验 d_vis 在行空间内的投影残差与 R·d_blind 残差。
+
+**English**: For each attribute we prepare target/non-target text sets (topic: Sports vs
+Sci/Tech; formality: formal vs informal; language: Chinese vs English sentences). We run
+unsteered forwards, average the MoE-block input hidden states over tokens per layer, and take
+the per-layer mean difference between the two sets as the contrastive direction; this is done
+separately for the `h_vis`, full-residual, and `h_blind` channels, and each layer's direction
+is L2-normalized. Per-layer normalization has two rationales: (1) the control subspace rotates
+across layers, so a single shared vector is ineffective—each layer gets its own direction;
+(2) normalization makes α comparable across layers. We explicitly remove confounds: formality
+is stratified within the news and answers genres (high vs low score within each genre), so the
+direction is not "formality vs genre"; the language attribute uses parallel translations from
+XNLI, keeping Chinese and English content aligned and topic-neutral. Extracted directions are
+checked for h_vis row-space residual and R·d_blind residual.
+
+### 9.4 评测探针 · Outcome measures: linear probes
+
+**中文**：控制强度和属性漂移由一个轻量二分类逻辑回归探针度量：采集模型末层 hidden state 的
+token 均值（mean-pooled embedding），在目标/非目标训练集上拟合（z-score 标准化、固定种子），
+在 held-out 集上报告准确率（冒烟：话题 98.3%、正式度 79.5%、语言 100%，均过下限）。探针输出接近
+0/1 硬分类，因此"控制强度"实际近似"生成的文本被判定为目标类的比例"。两点设计考虑：
+(1) 探针在**未干预**模型上训练、用于**干预后**文本——这是近似信号，存在分布偏移，解读时需注明；
+(2) 探针与方向提取同源（同一模型同一层的表示），保证二者在同一坐标系里可比。
+
+**English**: Control strength and attribute drift are measured by a lightweight binary logistic
+regression probe: we collect mean-pooled final-layer hidden states (embeddings), fit the probe
+on target/non-target training sets (z-score standardization, fixed seed), and report held-out
+accuracy (smoke: topic 98.3%, formality 79.5%, language 100%, all above the floors). Probe
+outputs are close to hard 0/1 classifications, so "control strength" approximates the fraction
+of generated texts classified as the target attribute. Two design considerations: (1) the probe
+is trained on the *unsteered* model and applied to *steered* outputs—an approximate signal with
+distribution shift that must be acknowledged in interpretation; (2) the probe and the direction
+are derived from the same model and representation layer, keeping them comparable in one
+coordinate system.
+
+### 9.5 实验协议 · Experimental protocol
+
+**中文**：三属性 × 三条件（h_vis / full / h_blind）× 五档强度 α ∈ {0, 0.5, 1, 2, 4}；方向在全部
+16 层同时施加；greedy 解码、固定种子、max_new_tokens=32；每属性 50 条与提取集不重叠的评测
+prompt（正式度按体裁分层）。指标：(1) 控制强度 = 目标探针概率（语言属性用 CJK 字符占比）；
+(2) 副作用 = gpt2 在**续写片段**上的 ΔPPL（相对 α=0）+ 其余两个属性探针的漂移；
+(3) 路由变化 = α=2 时 router logits 相对变化（因果结构 sanity check）。最后画控制强度-副作用
+帕累托图，比较 h_vis 与全残差流。
+
+**English**: Three attributes × three conditions (`h_vis` / full / `h_blind`) × five scales
+α ∈ {0, 0.5, 1, 2, 4}; directions are applied at all 16 layers simultaneously; greedy decoding,
+fixed seed, max_new_tokens=32; 50 held-out prompts per attribute, disjoint from the extraction
+sets (formality stratified by genre). Metrics: (1) control strength = target probe probability
+(CJK character fraction for language); (2) side effects = gpt2 ΔPPL on the *continuation span*
+only (relative to α=0) plus drift of the other two attribute probes; (3) route change = relative
+change of router logits at α=2 as a causal-structure sanity check. Finally, control-vs-side-effect
+Pareto curves compare `h_vis` against full-residual steering.
+
+### 9.6 工程与可复现性 · Engineering and reproducibility
+
+**中文**：目标机器只有 19.3 GB 统一内存，单进程长时间驻留 MPS 会 OOM（曾因 embedding 大 batch
+前向触顶）。因此流水线拆成四个独立进程：prepare（CPU，方向+探针）→ generate（MPS，每属性一个
+进程，续写与 embedding 落盘）→ score（纯 CPU，不加载 OLMoE，只读 embedding + 探针 + gpt2）→
+layer-scan（MPS，可选）。中间结果全部落盘（cache/runs/embeddings），阶段间 `torch.mps.empty_cache()`，
+进程退出即彻底释放内存。复现性：固定种子、greedy 解码、每个 run 独立 JSON、已完成的 run 自动跳过
+（`--force` 重做）。
+
+**English**: The target machine has only 19.3 GB of unified memory; a long-lived single process
+on MPS runs out of memory (we hit the cap during large-batch embedding collection). The pipeline
+is therefore split into four separate processes: prepare (CPU: directions + probes) → generate
+(MPS, one process per attribute, continuations and embeddings written to disk) → score (pure CPU,
+no OLMoE: only saved embeddings + probes + gpt2) → layer-scan (MPS, optional). All intermediates
+are persisted (cache/runs/embeddings), `torch.mps.empty_cache()` runs between phases, and each
+process exiting fully reclaims memory. Reproducibility: fixed seeds, greedy decoding, one JSON
+per run, and completed runs are skipped automatically (`--force` redoes them).
+
+### 9.7 数据分析（冒烟结果）· Data analysis (smoke run)
+
+**中文**：冒烟用 4 条 prompt × 2 档 α，只验证链路与量级。三点关键读数：(1) 探针输出接近 0/1，
+4 条样本下控制强度只有 0/4…4/4 的分辨率，任何 0.25 级波动都是噪声；(2) 话题 h_vis steering
+没移动探针分数但路由变化达 1.6，正式度方向在冒烟中反向（P(formal) 0.667→0.48），两者都需正式
+实验用 50 条 prompt 判定是噪声还是方向质量问题；(3) 语言属性 h_vis 路由变化达 11.7 但输出仍为
+英文、CJK=0，且有重复退化——OLMoE 英文为主，控制通道能驱动路由却翻不出中文。另外，h_blind
+的路由变化（0.09–1.2）不为 0 是指标口径问题：当前指标是全部 16 层的均值，而 h_blind 会被专家
+加工后影响下游层的路由输入；干预层本层的路由扰动仍应为 ~1e-3（stage0 已证）。
+
+**English**: The smoke run used 4 prompts × 2 scales, to validate the pipeline and magnitudes
+only. Three key readings: (1) probe outputs are near-binary, so with 4 prompts the control
+strength has only 0/4…4/4 resolution—any 0.25-level movement is noise; (2) topic `h_vis` steering
+did not move the probe score but route change reached 1.6, while the formality direction moved
+the wrong way (P(formal) 0.667→0.48)—both need the full 50-prompt run to decide whether they are
+noise or a direction-quality problem; (3) for language, `h_vis` route change reached 11.7 yet the
+output stayed English (CJK=0) with one degenerate repetition—OLMoE is English-centric: the control
+channel can drive routing but cannot flip the output language. Also, the nonzero `h_blind` route
+change (0.09–1.2) is a metric-scope artifact: the current metric averages over all 16 layers,
+and `h_blind` content is processed by experts and affects downstream layers' router inputs; the
+intervention layer's own router perturbation should still be ~1e-3 (verified in stage0).
+
+### 9.8 局限与后续 · Limitations and next steps
+
+**中文**：(1) 冒烟样本过小，正式实验前先把探针训练量加大并复查正式度方向（若仍反向，需检查
+分层阈值与方向符号）；(2) 路由变化改为逐层报告，负对照以干预层为准；(3) 语言属性在英文为主
+的模型上可行性存疑，可退化为"路由扰动 vs 输出语言不变"的对照，或整体移交 Stage 3 用更强的
+多语言模型；(4) 探针存在干预前后分布偏移，论文中应如实讨论。
+
+**English**: (1) The smoke sample is too small; before the full run, increase probe training
+data and re-check the formality direction (if it still reverses, revisit stratification
+thresholds and direction sign); (2) report route change per layer, with the negative control
+based on the intervention layer; (3) the language attribute is of questionable viability on an
+English-centric model—either reframe it as "route perturbation vs unchanged output language", or
+defer it to Stage 3 with a stronger multilingual model; (4) the probe is trained pre-steering and
+applied post-steering, a distribution shift that should be discussed honestly in the paper.
