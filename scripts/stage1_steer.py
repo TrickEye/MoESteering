@@ -319,7 +319,8 @@ def route_rel_change(model, tokenizer, prompts, interventions, decompositions, *
                 h.remove()
         for l in base:
             if l in iv:
-                changes.append(rel_max_change(iv[l][0, -1], base[l][0, -1]))
+                # gate logits are (T, E); compare the last token's full expert vector
+                changes.append(rel_max_change(iv[l][-1], base[l][-1]))
     return float(sum(changes) / len(changes)) if changes else 0.0
 
 
@@ -691,7 +692,7 @@ def cmd_diag_direction(args) -> None:
         for t in texts:
             g = _forward_logits(model, tokenizer, t, [], decompositions)
             for l in range(num_layers):
-                lt = g[l][0, -1]
+                lt = g[l][-1]  # gate logits are (T, E): last token, all experts
                 logit_sum[l] += lt.cpu()
                 hist[l].scatter_(0, lt.topk(top_k).indices.cpu(), 1)
             n += 1
@@ -712,8 +713,8 @@ def cmd_diag_direction(args) -> None:
         base = _forward_logits(model, tokenizer, prompt, [], decompositions)
         steered = _forward_logits(model, tokenizer, prompt, interventions, decompositions)
         for l in range(num_layers):
-            bl = base[l][0, -1]
-            sl = steered[l][0, -1]
+            bl = base[l][-1]  # (E,)
+            sl = steered[l][-1]
             delta = (sl - bl).cpu()
             cos = float(torch.cosine_similarity(delta.unsqueeze(0), ref_dir[l].unsqueeze(0)).item())
             bi = bl.topk(top_k).indices
