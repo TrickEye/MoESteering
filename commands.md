@@ -117,6 +117,11 @@ PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
 # 话题逐层扫描（可选，需先跑正式）
 PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
   scripts/stage1_driver.py --layer-scan --out-dir results/stage1
+
+# 方向质量诊断（不重跑生成；验证 d_vis 是否把路由推向目标集）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_steer.py diag-direction --device mps --quantize int4 \
+  --attributes topic --out-dir results/stage1 --scale 2.0
 ```
 
 阶段要点：

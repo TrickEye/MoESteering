@@ -195,12 +195,47 @@ prompt 宽度切片）。每个 run 保存：prompt、续写文本、续写 embe
 
 **后续工作（按优先级）**
 
-- **方向质量检查**：把 d_vis 作用于 held-out 激活，验证路由选择是否确实移向目标集的专家分布；
-  若方向不能改变路由选择，先修方向提取（改用末 token、更大样本、或探针式方向）。
+- **方向质量检查**：把 d_vis 作用于 held-out 激活，验证路由选择是否确实移向目标集的专家分布
+  （已实现为 `diag-direction`，见 7.1）；若方向不能改变路由选择，先修方向提取（改用末 token、
+  更大样本、或探针式方向）。
 - **补退化指标**：distinct-n / self-BLEU / 重复 n-gram 占比，作为帕累托图的副作用轴之一。
 - **正式度度量重构**：在续写域重新校准（对基线续写标注/打分后重训探针），或改用 prompt+续写全文打分。
 - **解码与层策略**：试 sampling 解码、逐层敏感性扫描（现有 layer-scan 未跑），判断是"方向无效"
   还是"greedy 吞掉了控制信号"。
+
+### 7.1 方向质量诊断（diag-direction）
+
+**要干什么**：不重跑生成流水线，只用缓存的 `directions_<attr>.pt`（h_vis 通道方向）在 held-out
+prompt 上做两次前向（无干预 vs 施加 α=2），逐层计算三个指标：
+
+1. **cos（logit 方向对齐）**：`Δlogits = steered − base` 与"目标集平均 router logits − 非目标集
+   平均 router logits"的余弦相似度——方向有没有把路由分数推向目标集一侧；
+2. **top-k 重叠**：干预前后每层 top-8 专家 ID 的 Jaccard 重叠——路由到底变了多少；
+3. **toward 分数**：干预后专家选择直方图与目标集/非目标集参考直方图的相似度差
+   `sim(steered, target) − sim(steered, non-target)`，并与基线（未干预）对比得到 `toward_gain`。
+
+**验证什么**：区分两种失败模式——
+- 若 `cos ≈ 0` 或 `toward_gain ≤ 0`：方向**没有把路由推向目标集**，是方向提取本身的问题
+  （均值稀释、单位化、样本不足），需要换提取方式；
+- 若 `cos > 0`、`toward_gain > 0` 但生成控制仍无效：方向确实改变了路由，但"改路由 ≠ 改输出"
+  （专家多义、路径才是单义控制单位），这对应 H1 的深层空结果，不是工程 bug。
+
+**预期效果**：
+- 方向有效：多数层 `cos > 0`、`toward_gain > 0`，top-k 重叠适中（路由有变化但未随机化，约 0.3–0.8）；
+- 方向无效：`cos` 接近 0 或为负、`toward_gain ≤ 0`，top-k 重叠要么接近 1（方向没扰动路由）
+  要么接近 0（纯随机扰动）；
+- 分层视图预期中间层（约 8–13）贡献最大，与"控制子空间逐层旋转、内容逐层累积"的机制一致。
+
+**运行命令**（需非沙箱；先跑过 `prepare` 生成方向缓存）：
+
+```bash
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_steer.py diag-direction --device mps --quantize int4 \
+  --attributes topic --out-dir results/stage1 --scale 2.0
+```
+
+输出：`results/stage1/diag_direction_topic.json`（逐层 cos / top-k 重叠 / toward 分数 + 总判定）
+与同名 PNG（逐层 base vs steered 的 toward 分数曲线）。
 
 ## 7. 已知问题与后续工作
 
