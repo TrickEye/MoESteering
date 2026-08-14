@@ -332,6 +332,26 @@ PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
 输出：`results/stage1/path_steer_topic.json`（三变体的控制强度/PPL/重复度/漂移 + 原型路径逐层表）
 与同名 PNG（三指标对比柱状图）。
 
+**实测结果（topic，α=1，logit_boost=5，50 prompt）**
+
+| 变体 | 控制强度 P(Sports) | gpt2 PPL | 重复度 | 样本形态 |
+|---|---|---|---|---|
+| base | 0.500 | 8.55 | 0.024 | 正常流畅续写 |
+| logit_patch | **0.052** | **517.2** | 0.050 | 非语言符号串（"#T + ##, #ou #05/N404/…"） |
+| h_vis_pinv | **0.084** | **124.4** | 0.171 | 重复退化（"sama aaaa…"） |
+
+**解读**：强制把每层 top-8 选成目标类原型专家，**没有**把输出推向目标，反而彻底破坏生成
+（PPL 从 8.55 爆到 517，产出非语言 token 汤）；h_vis 伪逆实现复现了同样的失败（PPL 124、
+重复度 0.17）。结论：**固定的全局原型路径不是因果控制单位**——专家路径只有在与其内容
+（h_blind）匹配时才是单义的，脱离内容强行移植路径会让模型用"错配的专家"计算，直接崩坏。
+这也从因果侧闭合了 7.2 的判断：路径可分（84%）≠ 路径可移植。
+
+**待办**：
+1. 稳健性复核：`--logit-boost 2`（更温和的偏置）重跑一次，确认失败不是 boost 过大所致；
+2. 若复核仍失败 → 路由层面的控制路线在 OLMoE+本协议下收敛为负结果，论文转向
+   **内容通道（Stage 2 的 h_blind 编辑）**——那是本分解唯一有结构性保证的干预方向
+   （改 h_blind 不动路由，stage0 已证）。
+
 ## 8. 结果文件
 
 - 冒烟：`../results/stage1_smoke/`（summary.json、probe_metrics.json、<attr>_<channel>.json、pareto_*.png）
