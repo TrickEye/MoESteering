@@ -206,27 +206,45 @@ prompt 宽度切片）。每个 run 保存：prompt、续写文本、续写 embe
 - **解码与层策略**：试 sampling 解码、逐层敏感性扫描（现有 layer-scan 未跑），判断是"方向无效"
   还是"greedy 吞掉了控制信号"。
 
+## 7. 已知问题与后续工作
+
+- **内存策略**：19.3 GB 统一内存下，单进程长时间驻留 MPS 会触顶（曾因 embedding 大 batch 前向 OOM）；
+  现改为分进程流水线 + 中间结果落盘 + 阶段间 `torch.mps.empty_cache()`，score 阶段完全不加载 OLMoE。
+- **方向质量检查**：已实现为 `diag-direction`（见 7.1），确认 d_vis 是否把路由推向目标集。
+- **路由变化指标**：gate logits 实为 (T, E) 二维，早期实现取了首 token 单专家标量作 proxy；
+  已修复为末 token 全专家向量（`route_rel_change` 与 diag 均如此），正式复跑后以新值为准。
+- **语言属性**：CJK 占比可能长期为 0；作为 H1 的"语言"属性可行性存疑，可退化为
+  "路由扰动 vs 输出语言不变"的对照，或把语言属性移出 Stage 1、留给 Stage 3。
+- **正式运行待办**：50 prompt × 5 档 × 3 条件 × 3 属性 + 话题逐层扫描；完成后按第 6 节口径
+  更新本文件的正式结果表，再做 H1 判定（帕累托占优 + 负对照）。
+
 ### 7.1 方向质量诊断（diag-direction）
 
 **要干什么**：不重跑生成流水线，只用缓存的 `directions_<attr>.pt`（h_vis 通道方向）在 held-out
-prompt 上做两次前向（无干预 vs 施加 α=2），逐层计算三个指标：
+prompt 上做两次前向（无干预 vs 施加 h_vis 方向），逐层计算指标；支持 `--scale 2,4,8` 强度扫描：
 
 1. **cos（logit 方向对齐）**：`Δlogits = steered − base` 与"目标集平均 router logits − 非目标集
    平均 router logits"的余弦相似度——方向有没有把路由分数推向目标集一侧；
 2. **top-k 重叠**：干预前后每层 top-8 专家 ID 的 Jaccard 重叠——路由到底变了多少；
 3. **toward 分数**：干预后专家选择直方图与目标集/非目标集参考直方图的相似度差
-   `sim(steered, target) − sim(steered, non-target)`，并与基线（未干预）对比得到 `toward_gain`。
+   `sim(steered, target) − sim(steered, non-target)`，并与基线（未干预）对比得到 `toward_gain`；
+4. **sim(target, non-target)**：两个参考专家直方图本身的逐层相似度——衡量两类本来就共用多少专家
+   （若接近 1，说明专家身份本身不承载类别，支持"路径才是控制单位"）。
 
-**验证什么**：区分两种失败模式——
+**验证什么**：区分两种失败模式，并用强度扫描区分"强度不够"与"机制不对"——
 - 若 `cos ≈ 0` 或 `toward_gain ≤ 0`：方向**没有把路由推向目标集**，是方向提取本身的问题
   （均值稀释、单位化、样本不足），需要换提取方式；
 - 若 `cos > 0`、`toward_gain > 0` 但生成控制仍无效：方向确实改变了路由，但"改路由 ≠ 改输出"
-  （专家多义、路径才是单义控制单位），这对应 H1 的深层空结果，不是工程 bug。
+  （专家多义、路径才是单义控制单位），这对应 H1 的深层空结果，不是工程 bug；
+- α 增大后 `overlap` 明显下降但 `toward_gain` 仍 ≈0 → 机制结论（专家 ID 与类别无关）；
+  `overlap` 下降且 `toward_gain` 转正 → 只是强度不够，加大 α 或改层策略即可。
 
 **预期效果**：
 - 方向有效：多数层 `cos > 0`、`toward_gain > 0`，top-k 重叠适中（路由有变化但未随机化，约 0.3–0.8）；
 - 方向无效：`cos` 接近 0 或为负、`toward_gain ≤ 0`，top-k 重叠要么接近 1（方向没扰动路由）
   要么接近 0（纯随机扰动）；
+- `sim(target, non-target)` 接近 1 且 `toward_gain ≈ 0`：两类共用专家集合，h_vis 逐层 steering
+  改变不了"选哪类专家"，需要转向路径级控制；
 - 分层视图预期中间层（约 8–13）贡献最大，与"控制子空间逐层旋转、内容逐层累积"的机制一致。
 
 **运行命令**（需非沙箱；先跑过 `prepare` 生成方向缓存）：
@@ -234,23 +252,43 @@ prompt 上做两次前向（无干预 vs 施加 α=2），逐层计算三个指�
 ```bash
 PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
   scripts/stage1_steer.py diag-direction --device mps --quantize int4 \
-  --attributes topic --out-dir results/stage1 --scale 2.0
+  --attributes topic --out-dir results/stage1 --scale 2,4,8
 ```
 
-输出：`results/stage1/diag_direction_topic.json`（逐层 cos / top-k 重叠 / toward 分数 + 总判定）
-与同名 PNG（逐层 base vs steered 的 toward 分数曲线）。
+输出：`results/stage1/diag_direction_topic.json`（`reference_sim_target_non_target_per_layer` +
+每档 α 的逐层 cos / top-k 重叠 / toward 分数 + 判定）与同名 PNG（逐层 toward_gain 与 overlap 曲线，每档一条线）。
 
-## 7. 已知问题与后续工作
+### 7.2 路径级分析（path-analysis）
 
-- **内存策略**：19.3 GB 统一内存下，单进程长时间驻留 MPS 会触顶（曾因 embedding 大 batch 前向 OOM）；
-  现改为分进程流水线 + 中间结果落盘 + 阶段间 `torch.mps.empty_cache()`，score 阶段完全不加载 OLMoE。
-- **方向质量检查**：正式实验需在 score 阶段加一项 sanity——把提取的方向作用于 held-out 激活，
-  确认目标类 logit 移动方向正确（尤其正式度属性，冒烟出现方向相反的迹象）。
-- **路由变化指标**：改为逐层报告，负对照以干预层数值为准（应回到 ~1e-3 量级）。
-- **语言属性**：CJK 占比可能长期为 0；作为 H1 的"语言"属性可行性存疑，可退化为
-  "路由扰动 vs 输出语言不变"的对照，或把语言属性移出 Stage 1、留给 Stage 3。
-- **正式运行待办**：50 prompt × 5 档 × 3 条件 × 3 属性 + 话题逐层扫描；完成后按第 6 节口径
-  更新本文件的正式结果表，再做 H1 判定（帕累托占优 + 负对照）。
+**要干什么**：把每层 top-8 专家 ID 拼成专家路径（16×8），复用 generate 阶段的同一批 prompt
+（读 `runs/<attr>_h_vis_0.json`）与缓存方向，做 base vs h_vis 前向，计算：
+
+1. **路径可分性**：展开的路径 one-hot 特征（16×64）上训练逻辑回归（sports vs sci/tech，
+   ref 各 50 条、50% 划分），报告 held-out 准确率——专家路径本身是否编码话题；
+2. **参考路径相似度**：目标/非目标路径直方图（拼接后）的余弦——两类路径有多不同；
+3. **干预效果**：base vs steered 的逐层路径 Jaccard 重叠，以及路径级 toward 分数
+   （`sim(steered, target_path) − sim(steered, non_target_path)`）与基线对比的 `gain`。
+
+**验证什么**：回答"控制单位是不是路径"——
+- 路径 held-out 准确率高（≥0.75）→ 路径可区分两类，是潜在控制单位；
+- 若 steered 路径 `gain > 0` → h_vis steering 确实把路径推向目标类，只是没推够（强度/层策略问题）；
+- 若 `gain ≤ 0` → 当前 steering 不动路径，需要路径目标化的干预（如把首层 h_vis 指向目标路径原型）。
+
+**预期效果**：
+- 路径可分 + steering 不动路径 → 下一步做"路径级 steering"（干预目标从"每层专家方向"换成
+  "目标路径原型"）；
+- 路径也不可分 → 话题在本模型的路由层面没有编码，回到内容通道（Stage 2 的 h_blind 编辑）或换模型。
+
+**运行命令**（需非沙箱；复用 runs/ 的 prompt 与 cache 方向，无需重训）：
+
+```bash
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_steer.py path-analysis --device mps --quantize int4 \
+  --attributes topic --out-dir results/stage1 --scale 2
+```
+
+输出：`results/stage1/path_analysis_topic.json`（路径分类 held-out 准确率、参考路径相似度、
+toward base/steered/gain、逐层路径重叠、判定）与同名 PNG。
 
 ## 8. 结果文件
 

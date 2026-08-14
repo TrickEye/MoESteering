@@ -652,24 +652,24 @@ def _forward_logits(model, tokenizer, text: str, interventions, decompositions) 
 
 
 def cmd_diag_direction(args) -> None:
-    """Validate that an extracted h_vis direction really moves router decisions
-    toward the target class, on held-out prompts (no retraining needed).
+    """Validate that an extracted h_vis direction moves router decisions toward
+    the target class on held-out prompts; supports an alpha sweep.
 
-    Metrics per layer:
+    Metrics per layer and per scale:
       - cos: cosine between (steered - base) router-logit delta and the
         target-minus-non-target reference logit direction;
       - overlap: Jaccard of top-k expert IDs, base vs steered;
-      - toward score: sim(steered expert histogram, target histogram)
-        minus sim(steered histogram, non-target histogram), vs the same for
-        the base forward (toward_gain = steered - base).
+      - toward score: sim(steered expert histogram, target histogram) minus
+        sim(steered histogram, non-target histogram), vs base (toward_gain);
+      - sim_target_non_target: how similar the two reference expert
+        histograms are per layer (if ~1, expert identity is class-agnostic).
     """
     device = args.device or "mps"
     model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     attr = [a.strip() for a in args.attributes.split(",")][0]
-    dpath = cache_path(out_dir, f"directions_{attr}.pt")
-    directions = load_cached(dpath)
+    directions = load_cached(cache_path(out_dir, f"directions_{attr}.pt"))
     if directions is None:
         raise RuntimeError(f"directions cache missing for {attr}; run 'prepare' first")
     data = prepare_attribute(attr, Path(args.data_dir), args)
@@ -679,9 +679,10 @@ def cmd_diag_direction(args) -> None:
     num_layers = len(decompositions)
     num_experts = int(decompositions[0].R.shape[0])
     top_k = int(getattr(model.config, "num_experts_per_tok", 8))
+    scales = [float(s) for s in str(args.scale).split(",")]
     print(
         f"[diag] attribute={attr} ref_pos={len(ref_pos)} ref_neg={len(ref_neg)} "
-        f"prompts={len(prompts)} scale={args.scale} top_k={top_k}/{num_experts}",
+        f"prompts={len(prompts)} scales={scales} top_k={top_k}/{num_experts}",
         flush=True,
     )
 
@@ -702,76 +703,93 @@ def cmd_diag_direction(args) -> None:
     neg_logits, neg_hist = ref_stats(ref_neg)
     ref_dir = pos_logits - neg_logits
     ref_dir = ref_dir / ref_dir.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    print(f"[diag] reference router-logit direction norm per layer: {ref_dir.norm(dim=1).mean():.3f}", flush=True)
+    sim_t_n = [
+        float(torch.cosine_similarity(pos_hist[l].reshape(1, -1), neg_hist[l].reshape(1, -1)).item())
+        for l in range(num_layers)
+    ]
+    print(f"[diag] mean reference sim(target_hist, non_target_hist) = {sum(sim_t_n) / len(sim_t_n):.3f}", flush=True)
 
-    interventions = build_steering_interventions(directions, channel="h_vis", scale=args.scale)
-    base_hist = torch.zeros(num_layers, num_experts)
-    steered_hist = torch.zeros(num_layers, num_experts)
-    n = 0
-    per_layer: dict[int, dict] = {l: {"cos": [], "overlap": []} for l in range(num_layers)}
-    for prompt in tqdm(prompts, desc="  diag forward"):
-        base = _forward_logits(model, tokenizer, prompt, [], decompositions)
-        steered = _forward_logits(model, tokenizer, prompt, interventions, decompositions)
+    per_scale: dict[str, dict] = {}
+    for scale in scales:
+        interventions = build_steering_interventions(directions, channel="h_vis", scale=scale)
+        base_hist = torch.zeros(num_layers, num_experts)
+        steered_hist = torch.zeros(num_layers, num_experts)
+        per_layer: dict[int, dict] = {l: {"cos": [], "overlap": []} for l in range(num_layers)}
+        n = 0
+        for prompt in tqdm(prompts, desc=f"  diag α={scale:g}", leave=False):
+            base = _forward_logits(model, tokenizer, prompt, [], decompositions)
+            steered = _forward_logits(model, tokenizer, prompt, interventions, decompositions)
+            for l in range(num_layers):
+                bl = base[l][-1]  # (E,)
+                sl = steered[l][-1]
+                delta = (sl - bl).cpu()
+                cos = float(torch.cosine_similarity(delta.unsqueeze(0), ref_dir[l].unsqueeze(0)).item())
+                bi = bl.topk(top_k).indices.cpu()
+                si = sl.topk(top_k).indices.cpu()
+                bi_set, si_set = set(bi.tolist()), set(si.tolist())
+                union = bi_set | si_set
+                overlap = (len(bi_set & si_set) / len(union)) if union else 1.0
+                per_layer[l]["cos"].append(cos)
+                per_layer[l]["overlap"].append(overlap)
+                base_hist[l].scatter_(0, bi, 1)
+                steered_hist[l].scatter_(0, si, 1)
+            n += 1
+        base_hist = base_hist / max(n, 1)
+        steered_hist = steered_hist / max(n, 1)
+
+        rows = []
         for l in range(num_layers):
-            bl = base[l][-1]  # (E,)
-            sl = steered[l][-1]
-            delta = (sl - bl).cpu()
-            cos = float(torch.cosine_similarity(delta.unsqueeze(0), ref_dir[l].unsqueeze(0)).item())
-            bi = bl.topk(top_k).indices
-            si = sl.topk(top_k).indices
-            bi = bi.cpu()
-            si = si.cpu()
-            bi_set, si_set = set(bi.tolist()), set(si.tolist())
-            union = bi_set | si_set
-            overlap = (len(bi_set & si_set) / len(union)) if union else 1.0
-            per_layer[l]["cos"].append(cos)
-            per_layer[l]["overlap"].append(overlap)
-            base_hist[l].scatter_(0, bi, 1)
-            steered_hist[l].scatter_(0, si, 1)
-        n += 1
-    base_hist = base_hist / max(n, 1)
-    steered_hist = steered_hist / max(n, 1)
-
-    rows = []
-    for l in range(num_layers):
-        cos_vals = per_layer[l]["cos"]
-        sim = lambda h: torch.cosine_similarity(
-            h[l].reshape(1, -1), pos_hist[l].reshape(1, -1)
-        ).item()
-        simn = lambda h: torch.cosine_similarity(
-            h[l].reshape(1, -1), neg_hist[l].reshape(1, -1)
-        ).item()
-        base_toward = sim(base_hist) - simn(base_hist)
-        steered_toward = sim(steered_hist) - simn(steered_hist)
-        rows.append(
-            {
-                "layer": l,
-                "mean_cos": float(sum(cos_vals) / len(cos_vals)),
-                "frac_cos_positive": float(sum(c > 0 for c in cos_vals) / len(cos_vals)),
-                "mean_topk_overlap": float(sum(per_layer[l]["overlap"]) / len(per_layer[l]["overlap"])),
-                "base_toward_target": round(base_toward, 4),
-                "steered_toward_target": round(steered_toward, 4),
-                "toward_gain": round(steered_toward - base_toward, 4),
-            }
+            cos_vals = per_layer[l]["cos"]
+            sim_t = torch.cosine_similarity(base_hist[l].reshape(1, -1), pos_hist[l].reshape(1, -1)).item()
+            sim_n = torch.cosine_similarity(base_hist[l].reshape(1, -1), neg_hist[l].reshape(1, -1)).item()
+            sim_ts = torch.cosine_similarity(steered_hist[l].reshape(1, -1), pos_hist[l].reshape(1, -1)).item()
+            sim_ns = torch.cosine_similarity(steered_hist[l].reshape(1, -1), neg_hist[l].reshape(1, -1)).item()
+            rows.append(
+                {
+                    "layer": l,
+                    "mean_cos": float(sum(cos_vals) / len(cos_vals)),
+                    "frac_cos_positive": float(sum(c > 0 for c in cos_vals) / len(cos_vals)),
+                    "mean_topk_overlap": float(sum(per_layer[l]["overlap"]) / len(per_layer[l]["overlap"])),
+                    "sim_target_non_target": round(sim_t_n[l], 4),
+                    "base_toward_target": round(sim_t - sim_n, 4),
+                    "steered_toward_target": round(sim_ts - sim_ns, 4),
+                    "toward_gain": round((sim_ts - sim_ns) - (sim_t - sim_n), 4),
+                }
+            )
+        mean_cos = float(sum(r["mean_cos"] for r in rows) / len(rows))
+        mean_gain = float(sum(r["toward_gain"] for r in rows) / len(rows))
+        mean_overlap = float(sum(r["mean_topk_overlap"] for r in rows) / len(rows))
+        if mean_cos > 0.05 and mean_gain > 0:
+            verdict = "ALIGNED: direction moves router logits AND expert distribution toward the target set"
+        elif mean_cos > 0.05:
+            verdict = "PARTIAL: logits move in the right direction but expert distribution does not approach the target set"
+        else:
+            verdict = "MISALIGNED: direction does not shift routing toward the target set; rework extraction"
+        print(
+            f"[diag] α={scale:g}: mean_cos={mean_cos:+.4f} mean_toward_gain={mean_gain:+.4f} "
+            f"mean_topk_overlap={mean_overlap:.3f} -> {verdict}",
+            flush=True,
         )
-    mean_cos = float(sum(r["mean_cos"] for r in rows) / len(rows))
-    mean_gain = float(sum(r["toward_gain"] for r in rows) / len(rows))
-    mean_overlap = float(sum(r["mean_topk_overlap"] for r in rows) / len(rows))
-    print(
-        f"\n[diag] mean cos(delta_logits, target-non-target ref) = {mean_cos:+.4f}; "
-        f"mean toward_gain = {mean_gain:+.4f}; mean top-k overlap = {mean_overlap:.3f}",
-        flush=True,
-    )
-    if mean_cos > 0.05 and mean_gain > 0:
-        verdict = "ALIGNED: direction moves router logits toward the target set (expected)"
-    elif mean_cos > 0.05:
-        verdict = "PARTIAL: logits move in the right direction but expert distribution does not approach the target set"
-    else:
-        verdict = "MISALIGNED: direction does not shift routing toward the target set; rework extraction"
-    print(f"[diag] verdict: {verdict}", flush=True)
-    rows.append({"verdict": verdict, "mean_cos": round(mean_cos, 4), "mean_toward_gain": round(mean_gain, 4)})
+        per_scale[f"{scale:g}"] = {
+            "mean_cos": round(mean_cos, 4),
+            "mean_toward_gain": round(mean_gain, 4),
+            "mean_topk_overlap": round(mean_overlap, 4),
+            "verdict": verdict,
+            "layers": rows,
+        }
+
     (out_dir / f"diag_direction_{attr}.json").write_text(
-        json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(
+            {
+                "attribute": attr,
+                "scales": scales,
+                "reference_sim_target_non_target_per_layer": sim_t_n,
+                "per_scale": per_scale,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
 
     import matplotlib
@@ -779,19 +797,186 @@ def cmd_diag_direction(args) -> None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    layers = [r["layer"] for r in rows if "layer" in r]
-    fig, ax = plt.subplots(figsize=(9, 5))
-    ax.plot(layers, [r["base_toward_target"] for r in rows if "layer" in r], marker="o", label="base")
-    ax.plot(layers, [r["steered_toward_target"] for r in rows if "layer" in r], marker="o", label=f"h_vis α={args.scale}")
-    ax.axhline(0, color="gray", lw=0.8)
-    ax.set_xlabel("layer")
-    ax.set_ylabel("toward-target score (sim_t − sim_n)")
-    ax.set_title(f"direction quality: {attr} (h_vis α={args.scale})")
-    ax.legend()
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    for scale in scales:
+        rows = per_scale[f"{scale:g}"]["layers"]
+        layers = [r["layer"] for r in rows]
+        axes[0].plot(layers, [r["toward_gain"] for r in rows], marker="o", label=f"α={scale:g}")
+        axes[1].plot(layers, [r["mean_topk_overlap"] for r in rows], marker="o", label=f"α={scale:g}")
+    axes[0].axhline(0, color="gray", lw=0.8)
+    axes[0].set_xlabel("layer")
+    axes[0].set_ylabel("toward_gain (steered − base)")
+    axes[0].set_title(f"direction quality: {attr} — toward gain")
+    axes[0].legend()
+    axes[1].set_xlabel("layer")
+    axes[1].set_ylabel("top-k overlap (base vs steered)")
+    axes[1].set_title(f"direction quality: {attr} — routing change")
+    axes[1].legend()
     fig.tight_layout()
     fig.savefig(out_dir / f"diag_direction_{attr}.png", dpi=150)
     plt.close(fig)
     print(f"[diag] saved -> {out_dir / ('diag_direction_' + attr + '.json')} and .png", flush=True)
+    mps_cleanup(device)
+
+
+def cmd_path_analysis(args) -> None:
+    """Path-level analysis: are expert ID sequences (paths) class-separable, and
+    does h_vis steering move the path toward target-class paths?
+
+    Uses the same held-out prompts as the generate phase (loaded from
+    runs/<attr>_h_vis_0.json) and the cached directions; no retraining.
+    Metrics:
+      - path classifier held-out accuracy (flattened per-layer top-k one-hot);
+      - reference sim(target path hist, non-target path hist);
+      - per-layer top-k path overlap, base vs steered;
+      - path-level toward score (cos to target/non-target flattened path hist),
+        base vs steered, and toward_gain.
+    """
+    device = args.device or "mps"
+    model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    attr = [a.strip() for a in args.attributes.split(",")][0]
+    directions = load_cached(cache_path(out_dir, f"directions_{attr}.pt"))
+    if directions is None:
+        raise RuntimeError(f"directions cache missing for {attr}; run 'prepare' first")
+    data = prepare_attribute(attr, Path(args.data_dir), args)
+    ref_pos = data["probe_eval_pos"][: args.diag_n]
+    ref_neg = data["probe_eval_neg"][: args.diag_n]
+    run0 = runs_dir(out_dir) / f"{attr}_h_vis_0.json"
+    prompts = (
+        json.loads(run0.read_text(encoding="utf-8"))["prompts"][: args.eval_n]
+        if run0.exists()
+        else data["gen_prompts"][: args.eval_n]
+    )
+    num_layers = len(decompositions)
+    num_experts = int(decompositions[0].R.shape[0])
+    top_k = int(getattr(model.config, "num_experts_per_tok", 8))
+    scale = float(str(args.scale).split(",")[0])
+    print(
+        f"[path] attribute={attr} ref_pos={len(ref_pos)} ref_neg={len(ref_neg)} "
+        f"prompts={len(prompts)} scale={scale} top_k={top_k}/{num_experts}",
+        flush=True,
+    )
+
+    def collect_paths(texts):
+        paths = []
+        hist = torch.zeros(num_layers, num_experts)
+        for t in tqdm(texts, desc="  ref paths", leave=False):
+            g = _forward_logits(model, tokenizer, t, [], decompositions)
+            path = torch.stack([g[l][-1].topk(top_k).indices.cpu() for l in range(num_layers)])  # (L,K)
+            paths.append(path)
+            for l in range(num_layers):
+                hist[l].scatter_(0, path[l], 1)
+        return paths, hist / max(len(texts), 1)
+
+    pos_paths, pos_hist = collect_paths(ref_pos)
+    neg_paths, neg_hist = collect_paths(ref_neg)
+
+    def flat_feats(paths):
+        F = torch.zeros(len(paths), num_layers * num_experts)
+        layer_ids = torch.arange(num_layers).unsqueeze(1) * num_experts
+        for i, p in enumerate(paths):
+            F[i].scatter_(0, (layer_ids + p).reshape(-1), 1)
+        return F
+
+    X = torch.cat([flat_feats(pos_paths), flat_feats(neg_paths)])
+    y = torch.cat([torch.ones(len(pos_paths)), torch.zeros(len(neg_paths))]).long()
+    n_total = X.shape[0]
+    n_train = n_total // 2
+    perm = torch.randperm(n_total, generator=torch.Generator().manual_seed(args.seed))
+    probe = TrainableProbe(X.shape[1], seed=args.seed)
+    probe.fit(X[perm[:n_train]], y[perm[:n_train]], epochs=300, batch_size=64)
+    path_acc = probe.accuracy(X[perm[n_train:]], y[perm[n_train:]])
+    print(f"[path] path classifier held-out acc (sports vs sci/tech) = {path_acc:.3f}", flush=True)
+
+    flat_t = pos_hist.reshape(-1)
+    flat_n = neg_hist.reshape(-1)
+    sim_t_n_flat = float(torch.cosine_similarity(flat_t.reshape(1, -1), flat_n.reshape(1, -1)).item())
+    print(f"[path] reference sim(target path hist, non-target path hist) = {sim_t_n_flat:.3f}", flush=True)
+
+    interventions = build_steering_interventions(directions, channel="h_vis", scale=scale)
+    base_hist = torch.zeros(num_layers, num_experts)
+    steered_hist = torch.zeros(num_layers, num_experts)
+    per_layer: dict[int, list[float]] = {l: [] for l in range(num_layers)}
+    n = 0
+    for prompt in tqdm(prompts, desc="  base vs steered paths", leave=False):
+        base = _forward_logits(model, tokenizer, prompt, [], decompositions)
+        steered = _forward_logits(model, tokenizer, prompt, interventions, decompositions)
+        for l in range(num_layers):
+            bi = base[l][-1].topk(top_k).indices.cpu()
+            si = steered[l][-1].topk(top_k).indices.cpu()
+            bi_set, si_set = set(bi.tolist()), set(si.tolist())
+            union = bi_set | si_set
+            per_layer[l].append((len(bi_set & si_set) / len(union)) if union else 1.0)
+            base_hist[l].scatter_(0, bi, 1)
+            steered_hist[l].scatter_(0, si, 1)
+        n += 1
+    base_hist = base_hist / max(n, 1)
+    steered_hist = steered_hist / max(n, 1)
+
+    def flat_toward(h):
+        hf = h.reshape(-1)
+        return float(
+            torch.cosine_similarity(hf.reshape(1, -1), flat_t.reshape(1, -1)).item()
+            - torch.cosine_similarity(hf.reshape(1, -1), flat_n.reshape(1, -1)).item()
+        )
+
+    base_toward = flat_toward(base_hist)
+    steered_toward = flat_toward(steered_hist)
+    gain = steered_toward - base_toward
+    per_layer_overlap = [float(sum(v) / len(v)) for v in per_layer.values()]
+    print(
+        f"[path] path-level toward: base={base_toward:+.4f} steered={steered_toward:+.4f} "
+        f"gain={gain:+.4f}; mean per-layer path overlap={sum(per_layer_overlap) / len(per_layer_overlap):.3f}",
+        flush=True,
+    )
+    if path_acc < 0.6:
+        verdict = "paths NOT class-separable at router level; topic is not encoded in expert paths"
+    elif gain > 0.01:
+        verdict = "paths ARE class-separable AND steering moves paths toward target; path-level steering is the lever"
+    else:
+        verdict = "paths ARE class-separable but h_vis steering does not move paths toward target; need path-targeted intervention"
+    print(f"[path] verdict: {verdict}", flush=True)
+
+    (out_dir / f"path_analysis_{attr}.json").write_text(
+        json.dumps(
+            {
+                "attribute": attr,
+                "scale": scale,
+                "path_classifier_heldout_acc": round(float(path_acc), 4),
+                "reference_sim_target_non_target_path": round(sim_t_n_flat, 4),
+                "path_toward_base": round(base_toward, 4),
+                "path_toward_steered": round(steered_toward, 4),
+                "path_toward_gain": round(gain, 4),
+                "per_layer_path_overlap": [round(v, 4) for v in per_layer_overlap],
+                "verdict": verdict,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    layers = list(range(num_layers))
+    axes[0].plot(layers, per_layer_overlap, marker="o", label=f"base vs steered (α={scale:g})")
+    axes[0].set_xlabel("layer")
+    axes[0].set_ylabel("top-k path overlap (Jaccard)")
+    axes[0].set_title(f"path analysis: {attr} — routing change")
+    axes[0].legend()
+    axes[1].bar(["base", "steered"], [base_toward, steered_toward])
+    axes[1].set_ylabel("path-level toward score (sim_t − sim_n)")
+    axes[1].set_title(f"path analysis: {attr} — toward target paths")
+    fig.tight_layout()
+    fig.savefig(out_dir / f"path_analysis_{attr}.png", dpi=150)
+    plt.close(fig)
+    print(f"[path] saved -> {out_dir / ('path_analysis_' + attr + '.json')} and .png", flush=True)
     mps_cleanup(device)
 
 
@@ -875,7 +1060,9 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--embed-batch-size", type=int, default=4)
     parser.add_argument("--route-n", type=int, default=10)
     parser.add_argument("--diag-n", type=int, default=50, help="held-out texts per class for diag-direction")
-    parser.add_argument("--scale", type=float, default=2.0, help="steering scale for diag-direction")
+    parser.add_argument(
+        "--scale", default="2", help="steering scale(s) for diag-direction/path-analysis (comma-separated sweep)"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--force", action="store_true", help="redo cached runs")
@@ -885,7 +1072,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "generate", "score", "layer-scan", "diag-direction"):
+    for name in ("prepare", "generate", "score", "layer-scan", "diag-direction", "path-analysis"):
         p = sub.add_parser(name)
         add_common_args(p)
         p.set_defaults(command=name)
@@ -917,6 +1104,8 @@ def main() -> None:
         cmd_layer_scan(args)
     elif args.command == "diag-direction":
         cmd_diag_direction(args)
+    elif args.command == "path-analysis":
+        cmd_path_analysis(args)
 
 
 if __name__ == "__main__":
