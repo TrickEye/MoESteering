@@ -127,6 +127,11 @@ PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
 PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
   scripts/stage1_steer.py path-analysis --device mps --quantize int4 \
   --attributes topic --out-dir results/stage1 --scale 2
+
+# 路径目标化干预（base vs logit 直推原型专家 vs h_vis 伪逆实现；因果充分性+可实现性检验）
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_steer.py path-steer --device mps --quantize int4 \
+  --attributes topic --out-dir results/stage1 --scale 1 --logit-boost 5
 ```
 
 阶段要点：

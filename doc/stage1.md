@@ -290,6 +290,48 @@ PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
 输出：`results/stage1/path_analysis_topic.json`（路径分类 held-out 准确率、参考路径相似度、
 toward base/steered/gain、逐层路径重叠、判定）与同名 PNG。
 
+### 7.3 路径目标化干预（path-steer）
+
+**背景**：7.1/7.2 的结论是——方向提取正确（cos>0）、路径可区分两类（held-out 84%），
+但逐层 h_vis steering 推不动联合路径（toward_gain ≈ 0），α 加到能推动边际时生成已坍缩。
+因此下一步直接"把路径选到目标原型"上，检验路径是不是因果控制单位。
+
+**要干什么**：先从目标集（sports）参考路径里构建每层原型路径（该层 top-8 最常被选中的专家），
+然后跑三种生成变体：
+
+1. **base**：无干预，作对照；
+2. **logit_patch**：对每层 router logits 直接给原型专家加偏置（`--logit-boost`，默认 +5）——
+   **因果充分性检验**：强制走目标路径，输出话题是否跟着变；
+3. **h_vis_pinv**：用伪逆把同样的 logit 偏置实现到控制子空间（`d_l = R_l⁺ · bias_l`，然后加进
+   h_vis）——**几何可实现性检验**：目标路径选择能否用"只动 h_vis"的方式达成。
+
+指标：话题探针控制强度、gpt2 PPL、重复度（1 − distinct bigram，捕捉 α=4 那种语义坍缩）、
+属性漂移。
+
+**验证什么**：
+- 若 `logit_patch` 控制强度明显上升且不坍缩 → 路径选择是因果充分的控制单位，
+  论文方向成立（控制单位=路径）；
+- 若 `h_vis_pinv` 能复现 `logit_patch` 的大部分效果 → 路径 steering 可以几何地做在 h_vis 里，
+  这是 H1 的"最小干预坐标系"版本；
+- 若 `logit_patch` 也无效或同样坍缩 → 路由路径本身不是话题输出的充分原因，
+  话题控制要回到内容通道（Stage 2 的 h_blind 编辑）。
+
+**预期效果**：
+- `logit_patch`：控制强度应高于 base；PPL/重复度应不劣于 base（否则偏置过大，调 `--logit-boost`）；
+- `h_vis_pinv`：与 `logit_patch` 同向但幅度略小（伪逆只保证本层 logits 偏置精确，下游激活会漂移）；
+- 若两者都失败 → 直接进入 Stage 2 内容通道编辑。
+
+**运行命令**（需非沙箱；复用 cache 探针与 data，无需重跑 prepare/generate）：
+
+```bash
+PYTHONPATH=src /opt/anaconda3/envs/moe-steering/bin/python -u \
+  scripts/stage1_steer.py path-steer --device mps --quantize int4 \
+  --attributes topic --out-dir results/stage1 --scale 1 --logit-boost 5
+```
+
+输出：`results/stage1/path_steer_topic.json`（三变体的控制强度/PPL/重复度/漂移 + 原型路径逐层表）
+与同名 PNG（三指标对比柱状图）。
+
 ## 8. 结果文件
 
 - 冒烟：`../results/stage1_smoke/`（summary.json、probe_metrics.json、<attr>_<channel>.json、pareto_*.png）

@@ -31,11 +31,16 @@ import torch
 from tqdm import tqdm
 
 from moe_steering.decompose import decompose_router
-from moe_steering.eval_metrics import cjk_fraction, ppl_via_gpt2
-from moe_steering.hooks import register_gate_logits_capture, register_intervention_hooks
+from moe_steering.eval_metrics import cjk_fraction, ppl_via_gpt2, repetition_ratio
+from moe_steering.hooks import (
+    register_gate_logits_capture,
+    register_gate_logits_patch,
+    register_intervention_hooks,
+)
 from moe_steering.model import get_router_weights, load_model, load_tokenizer
 from moe_steering.probe import TrainableProbe, collect_embeddings, probe_score, train_probe
 from moe_steering.steering import (
+    ControlDirections,
     build_steering_interventions,
     extract_contrastive_directions,
 )
@@ -268,30 +273,47 @@ def run_key(attr: str, channel: str, scale: float) -> str:
 # Generation
 # ---------------------------------------------------------------------------
 
-def run_generation(model, tokenizer, prompts, interventions, *, max_new_tokens, batch_size, decompositions):
+def run_generation(
+    model,
+    tokenizer,
+    prompts,
+    interventions,
+    *,
+    max_new_tokens,
+    batch_size,
+    decompositions,
+    logit_biases=None,
+):
     conts: list[str] = []
     n_batches = (len(prompts) + batch_size - 1) // batch_size
-    for start in tqdm(range(0, len(prompts), batch_size), desc="  generate", total=n_batches, leave=False):
-        batch = list(prompts[start : start + batch_size])
-        enc = tokenizer(batch, return_tensors="pt", truncation=True, max_length=64, padding=True)
-        enc = {k: v.to(model.device) for k, v in enc.items()}
-        width = int(enc["input_ids"].shape[1])  # uniform prompt width after left padding
-        handles, _ = register_intervention_hooks(model, interventions, decompositions)
-        try:
-            with torch.inference_mode():
-                out = model.generate(
-                    **enc,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-        finally:
-            for h in handles:
-                h.remove()
-        if model.device.type == "mps":
-            torch.mps.empty_cache()
-        for i in range(len(batch)):
-            conts.append(tokenizer.decode(out[i, width:], skip_special_tokens=True))
+    patch_handles, _ = (
+        register_gate_logits_patch(model, logit_biases) if logit_biases else ([], {})
+    )
+    try:
+        for start in tqdm(range(0, len(prompts), batch_size), desc="  generate", total=n_batches, leave=False):
+            batch = list(prompts[start : start + batch_size])
+            enc = tokenizer(batch, return_tensors="pt", truncation=True, max_length=64, padding=True)
+            enc = {k: v.to(model.device) for k, v in enc.items()}
+            width = int(enc["input_ids"].shape[1])  # uniform prompt width after left padding
+            handles, _ = register_intervention_hooks(model, interventions, decompositions)
+            try:
+                with torch.inference_mode():
+                    out = model.generate(
+                        **enc,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+            finally:
+                for h in handles:
+                    h.remove()
+            if model.device.type == "mps":
+                torch.mps.empty_cache()
+            for i in range(len(batch)):
+                conts.append(tokenizer.decode(out[i, width:], skip_special_tokens=True))
+    finally:
+        for h in patch_handles:
+            h.remove()
     return conts
 
 
@@ -980,6 +1002,136 @@ def cmd_path_analysis(args) -> None:
     mps_cleanup(device)
 
 
+def cmd_path_steer(args) -> None:
+    """Path-targeted intervention: push each layer's top-k selection onto the
+    target class's prototype expert path, via two realizations:
+
+      - logit_patch: directly bias router logits (+boost on prototype experts),
+        a causal-sufficiency check ("does forcing target paths steer output?");
+      - h_vis_pinv: realize the same logit bias inside the control subspace via
+        d_l = R_l^+ @ bias_l (pseudoinverse), the geometrically faithful
+        version of path steering in h_vis.
+
+    Reports topic control, gpt2 PPL, repetition (degeneracy) and drift.
+    """
+    device = args.device or "mps"
+    model, tokenizer, decompositions, _ = load_model_and_decomps(args.model, device, args.quantize)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    attr = [a.strip() for a in args.attributes.split(",")][0]
+    data = prepare_attribute(attr, Path(args.data_dir), args)
+    ref_pos = data["probe_eval_pos"][: args.diag_n]
+    prompts = data["gen_prompts"][: args.eval_n]
+    num_layers = len(decompositions)
+    num_experts = int(decompositions[0].R.shape[0])
+    top_k = int(getattr(model.config, "num_experts_per_tok", 8))
+    scale = float(str(args.scale).split(",")[0])
+    print(
+        f"[path-steer] attribute={attr} ref_pos={len(ref_pos)} prompts={len(prompts)} "
+        f"scale={scale} logit_boost={args.logit_boost} top_k={top_k}/{num_experts}",
+        flush=True,
+    )
+
+    # 1) target prototype path: per-layer most frequent experts among target paths
+    hist = torch.zeros(num_layers, num_experts)
+    for t in tqdm(ref_pos, desc="  target paths", leave=False):
+        g = _forward_logits(model, tokenizer, t, [], decompositions)
+        for l in range(num_layers):
+            hist[l].scatter_(0, g[l][-1].topk(top_k).indices.cpu(), 1)
+    prototype = hist.topk(top_k, dim=1).indices  # (L, K)
+    bias = torch.zeros(num_layers, num_experts)
+    for l in range(num_layers):
+        bias[l].scatter_(0, prototype[l], args.logit_boost)
+    print(f"[path-steer] prototype path built (first layer experts: {prototype[0].tolist()})", flush=True)
+
+    # 2) h_vis realization: d_l = R_l^+ @ bias_l
+    dirs = []
+    for l, decomp in enumerate(decompositions):
+        d = (torch.linalg.pinv(decomp.R.float()) @ bias[l]).cpu()  # (D,)
+        dirs.append(d)
+    cd = ControlDirections(
+        attribute=attr,
+        layers=list(range(num_layers)),
+        vectors={"h_vis": dirs},
+        norms={"h_vis": [float(d.norm()) for d in dirs]},
+        ortho_checks={"h_vis": [{} for _ in dirs]},
+    )
+    iv_h_vis = build_steering_interventions(cd, channel="h_vis", scale=scale)
+    biases = {l: bias[l] for l in range(num_layers)}
+
+    # 3) probes + gpt2
+    probes = _probes_for_scoring(out_dir, [attr], args.seed)
+    gpt2 = _load_gpt2(args)
+
+    variants = {
+        "base": ([], None),
+        "logit_patch": ([], biases),
+        "h_vis_pinv": (iv_h_vis, None),
+    }
+    results = {}
+    for name, (ivs, logit_b) in variants.items():
+        t0 = time.time()
+        conts = run_generation(
+            model,
+            tokenizer,
+            prompts,
+            ivs,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+            decompositions=decompositions,
+            logit_biases=logit_b,
+        )
+        print(f"[path-steer] {name}: {len(conts)} continuations in {time.time() - t0:.0f}s", flush=True)
+        mps_cleanup(device, f"after {name}")
+        emb = collect_embeddings(model, tokenizer, conts, batch_size=args.embed_batch_size, max_length=64)
+        control = probe_score(probes[attr], emb).tolist()
+        drift = {k: float(probe_score(probe, emb).mean()) for k, probe in probes.items() if k != attr}
+        ppl = None
+        if gpt2 is not None:
+            ppl = ppl_via_gpt2(prompts, conts, gpt2[0], gpt2[1], device="cpu", batch_size=args.batch_size)["mean_ppl"]
+        rep = [repetition_ratio(c) for c in conts]
+        results[name] = {
+            "control_mean": float(sum(control) / len(control)),
+            "control_per_prompt": [round(float(x), 4) for x in control],
+            "ppl": ppl,
+            "repetition_mean": float(sum(rep) / len(rep)),
+            "drift": drift,
+            "samples": conts[:3],
+        }
+        del emb
+        gc.collect()
+    results["meta"] = {
+        "attribute": attr,
+        "scale": scale,
+        "logit_boost": args.logit_boost,
+        "prototype_path_per_layer": [p.tolist() for p in prototype],
+    }
+    (out_dir / f"path_steer_{attr}.json").write_text(
+        json.dumps(results, indent=2, ensure_ascii=False, default=float), encoding="utf-8"
+    )
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    names = [n for n in variants]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    axes[0].bar(names, [results[n]["control_mean"] for n in names])
+    axes[0].set_title(f"{attr}: control (P(target))")
+    axes[1].bar(names, [results[n]["ppl"] if results[n]["ppl"] else 0 for n in names])
+    axes[1].set_title("gpt2 PPL")
+    axes[2].bar(names, [results[n]["repetition_mean"] for n in names])
+    axes[2].set_title("repetition (1 − distinct bigram)")
+    for ax in axes:
+        ax.tick_params(axis="x", rotation=20)
+    fig.tight_layout()
+    fig.savefig(out_dir / f"path_steer_{attr}.png", dpi=150)
+    plt.close(fig)
+    print(f"[path-steer] saved -> {out_dir / ('path_steer_' + attr + '.json')} and .png", flush=True)
+    mps_cleanup(device)
+
+
 def plot_pareto(attr: str, channel_blocks: dict, out_dir: Path) -> None:
     import matplotlib
 
@@ -1063,6 +1215,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--scale", default="2", help="steering scale(s) for diag-direction/path-analysis (comma-separated sweep)"
     )
+    parser.add_argument("--logit-boost", type=float, default=5.0, help="logit boost on prototype experts for path-steer")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--force", action="store_true", help="redo cached runs")
@@ -1072,7 +1225,15 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "generate", "score", "layer-scan", "diag-direction", "path-analysis"):
+    for name in (
+        "prepare",
+        "generate",
+        "score",
+        "layer-scan",
+        "diag-direction",
+        "path-analysis",
+        "path-steer",
+    ):
         p = sub.add_parser(name)
         add_common_args(p)
         p.set_defaults(command=name)
@@ -1106,6 +1267,8 @@ def main() -> None:
         cmd_diag_direction(args)
     elif args.command == "path-analysis":
         cmd_path_analysis(args)
+    elif args.command == "path-steer":
+        cmd_path_steer(args)
 
 
 if __name__ == "__main__":

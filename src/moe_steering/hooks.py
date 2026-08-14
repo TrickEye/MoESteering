@@ -180,3 +180,27 @@ def register_gate_logits_capture(model):
     for layer, block in enumerate(get_moe_blocks(model)):
         handles.append(block.gate.register_forward_hook(make_hook(layer)))
     return handles, out
+
+
+def register_gate_logits_patch(model, biases: dict[int, torch.Tensor]):
+    """Post-hooks adding a per-layer bias to router logits (logit-level path patching).
+
+    biases: {layer: (E,) tensor}. Returns (handles, patched_out) where
+    patched_out[layer] holds the last forward's patched logits.
+    """
+    patched_out: dict[int, torch.Tensor] = {}
+    handles = []
+
+    def make_hook(layer: int, bias: torch.Tensor):
+        def hook(module, args, output):
+            logits = output[0] if isinstance(output, tuple) else output
+            patched = logits + bias.to(device=logits.device, dtype=logits.dtype)
+            patched_out[layer] = patched.detach().float()
+            return patched
+
+        return hook
+
+    for layer, block in enumerate(get_moe_blocks(model)):
+        if layer in biases:
+            handles.append(block.gate.register_forward_hook(make_hook(layer, biases[layer])))
+    return handles, patched_out

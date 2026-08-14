@@ -25,6 +25,20 @@ def cjk_fraction(text: str) -> float:
     return han / len(chars)
 
 
+def distinct_bigram_ratio(text: str) -> float:
+    """Fraction of distinct adjacent bigrams (0..1); 1 = fully diverse."""
+    toks = text.split()
+    if len(toks) < 2:
+        return 0.0
+    bigrams = list(zip(toks, toks[1:]))
+    return len(set(bigrams)) / len(bigrams)
+
+
+def repetition_ratio(text: str) -> float:
+    """1 - distinct bigram ratio; high = degenerate repeated text."""
+    return 1.0 - distinct_bigram_ratio(text)
+
+
 def _continuation_nll(
     logits: torch.Tensor, input_ids: torch.Tensor, cont_len: int
 ) -> float:
