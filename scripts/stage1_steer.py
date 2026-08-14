@@ -692,7 +692,7 @@ def cmd_diag_direction(args) -> None:
             g = _forward_logits(model, tokenizer, t, [], decompositions)
             for l in range(num_layers):
                 lt = g[l][0, -1]
-                logit_sum[l] += lt
+                logit_sum[l] += lt.cpu()
                 hist[l].scatter_(0, lt.topk(top_k).indices.cpu(), 1)
             n += 1
         return logit_sum / n, hist / max(n, 1)
@@ -714,7 +714,7 @@ def cmd_diag_direction(args) -> None:
         for l in range(num_layers):
             bl = base[l][0, -1]
             sl = steered[l][0, -1]
-            delta = sl - bl
+            delta = (sl - bl).cpu()
             cos = float(torch.cosine_similarity(delta.unsqueeze(0), ref_dir[l].unsqueeze(0)).item())
             bi = bl.topk(top_k).indices
             si = sl.topk(top_k).indices
